@@ -19,6 +19,22 @@ QUIET = dict(mail_create_nosubscribe=True, mail_create_nolog=True, tracking_disa
              mail_notrack=True)
 
 
+def fully_reserved(pickings):
+    """Check quantities as well as status; a status alone is not a stock promise."""
+    if not pickings:
+        return False
+    for picking in pickings:
+        if picking.state == 'done':
+            continue
+        if picking.state != 'assigned':
+            return False
+        for move in picking.move_ids.filtered(lambda m: m.product_id.is_storable and m.state not in ('done', 'cancel')):
+            if float_compare(move.quantity, move.product_uom_qty,
+                             precision_rounding=move.product_uom.rounding) < 0:
+                return False
+    return True
+
+
 class BridgeStore(models.Model):
     _name = 'immortelle.woo.store'
     _description = 'WooCommerce connection'
@@ -94,7 +110,8 @@ class BridgeStore(models.Model):
             raise UserError('This release requires the verified one-step delivery warehouse.')
         if self.user_id.id in (1, 2):
             raise UserError('Use a dedicated integration user, not Administrator.')
-        service = self.with_user(self.user_id).with_company(self.company_id)
+        service = self.with_user(self.user_id).with_context(
+            allowed_company_ids=[self.company_id.id]).with_company(self.company_id)
         for model, operation in [('res.partner', 'create'), ('sale.order', 'create'),
                                  ('sale.order.line', 'create'), ('stock.picking', 'write')]:
             service.env[model].check_access(operation)
@@ -327,7 +344,7 @@ class BridgeOrder(models.Model):
     def _receipt(self, result):
         deliveries = self.sale_id.picking_ids.filtered(lambda p: p.picking_type_id.code == 'outgoing' and p.state != 'cancel')
         reserved = bool(self.sale_id and self.sale_id.state == 'sale' and self.state == 'ready' and
-                        deliveries and all(p.state in ('assigned', 'done') for p in deliveries))
+                        fully_reserved(deliveries))
         return {'result': result, 'order_id': self.woo_id, 'revision': self.revision,
                 'state': self.state, 'reserved': reserved, 'sale_reference': self.sale_id.name or None,
                 'message': self.problem or ''}
@@ -432,7 +449,7 @@ class BridgeOrder(models.Model):
         pickings = sale.picking_ids.filtered(lambda p: p.state not in ('done', 'cancel'))
         pickings.action_assign()
         stock_lines = sale.order_line.filtered(lambda l: l.product_id.is_storable)
-        if stock_lines and (not pickings or any(p.state != 'assigned' for p in pickings)):
+        if stock_lines and not fully_reserved(pickings):
             raise ReviewRequired('Insufficient reservable stock at the chosen warehouse')
         self.write({'sale_id': sale.id, 'contract_hash': commercial_fingerprint(payload)})
 
@@ -532,7 +549,7 @@ class BridgeOrder(models.Model):
             sale.action_confirm()
             pending = sale.picking_ids.filtered(lambda p: p.state not in ('done', 'cancel'))
             pending.action_assign()
-            if any(p.state != 'assigned' for p in pending):
+            if not fully_reserved(pending):
                 raise UserError('Target cannot reserve the full order. Original reservation is preserved by rollback.')
             record.store_id.sudo().write({'stock_dirty': True})
 

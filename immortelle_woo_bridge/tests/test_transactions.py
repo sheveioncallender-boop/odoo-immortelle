@@ -121,9 +121,12 @@ class TestBridgeTransactions(AccountTestInvoicingCommon):
     def accept(self, payload=None, expected='ready'):
         payload = payload or self.payload()
         receipt = self.service._accept(payload)
-        self.assertEqual(receipt['state'], expected, receipt.get('message'))
         record = self.env['immortelle.woo.order'].search([
             ('store_id', '=', self.store.id), ('woo_id', '=', payload['order_id'])])
+        details = receipt.get('message') or str([
+            (move.state, move.product_uom_qty, move.quantity, move.product_uom.name)
+            for move in record.sale_id.picking_ids.move_ids])
+        self.assertEqual(receipt['state'], expected, details)
         self.assertEqual(len(record), 1)
         return record, receipt
 
@@ -387,7 +390,7 @@ class TestBridgeTransactions(AccountTestInvoicingCommon):
         kit = self._create_product(name='Synthetic native kit', is_storable=True,
                                    type='consu', invoice_policy='delivery', standard_price=0,
                                    taxes_id=[Command.clear()], company_id=self.company.id)
-        self.env['mrp.bom'].create({
+        bom = self.env['mrp.bom'].create({
             'product_tmpl_id': kit.product_tmpl_id.id, 'product_id': kit.id,
             'type': 'phantom', 'product_qty': 1, 'company_id': self.company.id,
             'bom_line_ids': [Command.create({'product_id': self.item2.id, 'product_qty': 3})]})
@@ -399,6 +402,7 @@ class TestBridgeTransactions(AccountTestInvoicingCommon):
         self.assertEqual(record.sale_id.picking_ids.move_ids.product_id, self.item2)
         self.assertEqual(self.free(self.item2), 27)
         self.assertEqual(self.free(self.item), 10)
+        self.assertEqual(self.env['mrp.bom'].search([('product_tmpl_id', '=', kit.product_tmpl_id.id)]), bom)
 
     def test_stock_snapshot_contains_only_identity_and_availability(self):
         self.accept()
@@ -571,3 +575,42 @@ class TestBridgeTransactions(AccountTestInvoicingCommon):
         with self.assertRaises(ReviewRequired), self.env.cr.savepoint():
             record.with_user(self.service_user)._accounting()
         self.assertFalse(record.sale_id.invoice_ids)
+
+    def test_finished_goods_sale_preserves_detailed_odoo_recipe(self):
+        bom = self.env['mrp.bom'].create({
+            'product_tmpl_id': self.item.product_tmpl_id.id, 'product_id': self.item.id,
+            'type': 'normal', 'product_qty': 1, 'company_id': self.company.id,
+            'bom_line_ids': [Command.create({'product_id': self.item2.id, 'product_qty': 3})]})
+        recipe = [(line.product_id.id, line.product_qty) for line in bom.bom_line_ids]
+        record, _ = self.accept()
+        self.assertEqual(record.sale_id.picking_ids.move_ids.product_id, self.item)
+        self.assertEqual(self.free(self.item), 9)
+        self.assertEqual(self.free(self.item2), 30)
+        self.assertEqual([(line.product_id.id, line.product_qty) for line in bom.bom_line_ids], recipe)
+        self.assertEqual(self.env['mrp.bom'].search([('product_tmpl_id', '=', self.item.product_tmpl_id.id)]), bom)
+        self.assertFalse(self.env['mrp.production'].search([('product_id', '=', self.item.id)]))
+
+    def test_odoo_production_updates_finished_stock_and_keeps_components_in_odoo(self):
+        bom = self.env['mrp.bom'].create({
+            'product_tmpl_id': self.item.product_tmpl_id.id, 'product_id': self.item.id,
+            'type': 'normal', 'product_qty': 1, 'company_id': self.company.id,
+            'bom_line_ids': [Command.create({'product_id': self.item2.id, 'product_qty': 3})]})
+        production = self.env['mrp.production'].create({
+            'product_id': self.item.id, 'product_qty': 2, 'product_uom_id': self.item.uom_id.id,
+            'bom_id': bom.id, 'company_id': self.company.id,
+            'picking_type_id': self.warehouse.manu_type_id.id,
+            'location_src_id': self.warehouse.lot_stock_id.id,
+            'location_dest_id': self.warehouse.lot_stock_id.id,
+        })
+        production.action_confirm()
+        production._set_quantities()
+        production.button_mark_done()
+        self.assertEqual(production.state, 'done')
+        self.assertEqual(self.free(self.item), 12)
+        self.assertEqual(self.free(self.item2), 24)
+        self.assertEqual(production.move_raw_ids.product_id, self.item2)
+        self.assertEqual(production.move_raw_ids.location_id, self.warehouse.lot_stock_id)
+        payload = self.service._stock_payload()
+        self.assertEqual(payload['products'][0]['quantity'], 12)
+        self.assertNotIn('bom', json.dumps(payload))
+        self.assertEqual(len(payload['products']), 1)
