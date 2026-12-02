@@ -1,0 +1,447 @@
+"""Native ORM tests. Synthetic data only, in a disposable test database.
+
+These tests never contact WordPress or a payment gateway. Stock, sales, invoice,
+payment and reconciliation methods are real Odoo methods; only HTTP and the
+cron commit boundary are mocked. They are not a live-store acceptance test.
+"""
+import copy
+import json
+import os
+from datetime import timedelta
+from unittest.mock import Mock, patch
+
+from odoo import Command, fields
+from odoo.exceptions import AccessError, UserError, ValidationError
+from odoo.tests import new_test_user, tagged
+from odoo.addons.account.tests.common import AccountTestInvoicingCommon
+
+from ..core import ReviewRequired
+from ..models.bridge import QUIET
+
+
+@tagged('post_install', '-at_install')
+class TestBridgeTransactions(AccountTestInvoicingCommon):
+    country_code = 'US'
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.env = cls.env(context=dict(cls.env.context, **QUIET))
+        cls.company = cls.env.company
+        cls.warehouse = cls.env['stock.warehouse'].search([
+            ('company_id', '=', cls.company.id)], limit=1)
+        cls.warehouse.write({'delivery_steps': 'ship_only'})
+        cls.warehouse.out_type_id.reservation_method = 'at_confirm'
+        cls.second_warehouse = cls.env['stock.warehouse'].create({
+            'name': 'Synthetic second warehouse', 'code': 'TWO',
+            'company_id': cls.company.id, 'delivery_steps': 'ship_only'})
+        cls.second_warehouse.out_type_id.reservation_method = 'at_confirm'
+        cls.service_user = new_test_user(
+            cls.env, login='synthetic_bridge_service',
+            groups='base.group_user,immortelle_woo_bridge.group_bridge_service,'
+                   'sales_team.group_sale_salesman_all_leads,stock.group_stock_user,'
+                   'mrp.group_mrp_user,account.group_account_user',
+            company_id=cls.company.id,
+            company_ids=[Command.set(cls.company.ids)],
+        )
+        cls.item = cls._create_product(
+            name='Synthetic Odoo master product', default_code='SYNTHETIC-001',
+            is_storable=True, type='consu', invoice_policy='delivery',
+            list_price=112.5, standard_price=40, taxes_id=[Command.clear()],
+            company_id=cls.company.id,
+        )
+        cls.item2 = cls.item.copy({'name': 'Synthetic component', 'default_code': 'SYNTHETIC-002'})
+        cls.env['stock.quant']._update_available_quantity(cls.item, cls.warehouse.lot_stock_id, 10)
+        cls.env['stock.quant']._update_available_quantity(cls.item2, cls.warehouse.lot_stock_id, 30)
+        cls.pricelist = cls.env['product.pricelist'].create({
+            'name': 'Synthetic website currency', 'currency_id': cls.company.currency_id.id,
+            'company_id': cls.company.id})
+        cls.bank = cls.company_data['default_journal_bank']
+        cls.method = cls.bank.inbound_payment_method_line_ids[:1]
+        if not cls.method.payment_account_id:
+            cls.method.payment_account_id = cls.env['account.account'].create({
+                'name': 'Synthetic outstanding receipts', 'code': '199991',
+                'account_type': 'asset_current', 'reconcile': True,
+                'company_ids': [Command.set(cls.company.ids)]})
+
+    def setUp(self):
+        super().setUp()
+        self.env_patch = patch.dict(os.environ, {
+            'IMMORTELLE_WOO_ALLOWED_HOSTS': 'store.example.invalid',
+            'IMMORTELLE_WOO_SHARED_SECRET': 'synthetic-test-only-' + 'x' * 48,
+        })
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
+        self.http_patch = patch('requests.sessions.Session.request',
+                                side_effect=AssertionError('External HTTP forbidden in native tests'))
+        self.http_patch.start()
+        self.addCleanup(self.http_patch.stop)
+        self.store = self.env['immortelle.woo.store'].create({
+            'name': 'Synthetic connection', 'key': 'synthetic',
+            'website_url': 'https://store.example.invalid',
+            'company_id': self.company.id, 'user_id': self.service_user.id,
+            'warehouse_id': self.warehouse.id, 'pricelist_ids': [Command.set(self.pricelist.ids)],
+            'tax_policy': 'explicit', 'cutover_at': fields.Datetime.now() - timedelta(days=1),
+            'acceptance_complete': True,
+        })
+        self.mapping = self.env['immortelle.woo.mapping'].create({
+            'store_id': self.store.id, 'woo_product_id': 101, 'woo_variation_id': 102,
+            'product_id': self.item.id, 'website_label': 'Synthetic marketing name',
+            'units_per_woo': 1, 'evidence': 'Synthetic fixture; not a real product mapping',
+            'approved': True,
+        })
+        self.store.action_enable()
+        self.service = self.store.with_user(self.service_user).with_company(self.company).with_context(
+            allowed_company_ids=[self.company.id], **QUIET)
+
+    def payload(self, **changes):
+        stamp = fields.Datetime.now().isoformat() + 'Z'
+        data = {
+            'schema': 2, 'order_id': 10001, 'order_number': 'SYNTHETIC-10001', 'revision': 1,
+            'created_at': stamp, 'status': 'pending', 'currency': self.company.currency_id.name,
+            'total': '112.50', 'tax_total': '0', 'discount_total': '0',
+            'billing': {'country': 'TT', 'email': 'synthetic@example.invalid', 'first_name': 'Synthetic'},
+            'shipping': {'country': 'TT', 'first_name': 'Synthetic'}, 'customer_id': 51,
+            'special_tender': False, 'customer_note': 'Synthetic transaction test',
+            'payment': {'gateway': 'stripe', 'transaction_id': '', 'paid_at': None, 'captured': False},
+            'refunds': [], 'shipping_lines': [], 'fee_lines': [],
+            'lines': [{'id': 1, 'product_id': 101, 'variation_id': 102, 'quantity': '1',
+                       'subtotal': '112.50', 'subtotal_tax': '0', 'total': '112.50', 'tax': '0',
+                       'label': 'Website marketing label', 'type': 'variation', 'bundle_parent': 0,
+                       'bundle_children': [], 'bundled_item_id': 0, 'priced_individually': False}],
+        }
+        data.update(changes)
+        return data
+
+    def accept(self, payload=None, expected='ready'):
+        payload = payload or self.payload()
+        receipt = self.service._accept(payload)
+        self.assertEqual(receipt['state'], expected, receipt.get('message'))
+        record = self.env['immortelle.woo.order'].search([
+            ('store_id', '=', self.store.id), ('woo_id', '=', payload['order_id'])])
+        self.assertEqual(len(record), 1)
+        return record, receipt
+
+    def free(self, product=None, warehouse=None):
+        return (product or self.item).with_context(location=(warehouse or self.warehouse).lot_stock_id.id).free_qty
+
+    def capture(self, data):
+        data = copy.deepcopy(data)
+        data.update(status='processing', revision=data['revision'] + 1)
+        data['payment'].update(captured=True, transaction_id='synthetic_capture_1', paid_at=data['created_at'])
+        return data
+
+    def gateway(self):
+        self.env['immortelle.woo.gateway'].create({
+            'store_id': self.store.id, 'code': 'stripe', 'currency_id': self.company.currency_id.id,
+            'journal_id': self.bank.id, 'method_line_id': self.method.id, 'approved': True})
+        self.store.write({'auto_payments': True, 'auto_invoices': True})
+
+    def deliver(self, record):
+        picking = record.sale_id.picking_ids.filtered(lambda p: p.state != 'cancel')
+        for move in picking.move_ids:
+            move.write({'quantity': move.product_uom_qty, 'picked': True})
+        picking.button_validate()
+        self.assertTrue(all(p.state == 'done' for p in picking))
+
+    def test_service_reserves_without_changing_product_master(self):
+        before = (self.item.name, self.item.default_code, self.item.standard_price)
+        record, receipt = self.accept()
+        self.assertTrue(receipt['reserved'])
+        self.assertEqual(record.sale_id.state, 'sale')
+        self.assertEqual(self.free(), 9)
+        self.assertEqual((self.item.name, self.item.default_code, self.item.standard_price), before)
+        self.assertEqual(record.sale_id.order_line.imb_website_label, 'Website marketing label')
+        self.assertFalse(record.payment_id)
+        self.assertFalse(record.sale_id.invoice_ids)
+
+    def test_duplicate_and_stale_events_do_not_duplicate_sale_or_stock(self):
+        data = self.payload(revision=3)
+        record, _ = self.accept(data)
+        sale = record.sale_id
+        self.assertEqual(self.service._accept(data)['result'], 'duplicate')
+        data['revision'] = 2
+        self.assertEqual(self.service._accept(data)['result'], 'stale')
+        self.assertEqual(record.sale_id, sale)
+        self.assertEqual(self.free(), 9)
+
+    def test_reused_revision_with_different_body_rejected(self):
+        data = self.payload()
+        self.accept(data)
+        data['customer_note'] = 'different body'
+        with self.assertRaises(ReviewRequired):
+            self.service._accept(data)
+
+    def test_insufficient_stock_rolls_back_sale_and_reservation(self):
+        data = self.payload(total='1237.50')
+        data['lines'][0].update(quantity='11', subtotal='1237.50', total='1237.50')
+        record, receipt = self.accept(data, expected='review')
+        self.assertFalse(record.sale_id)
+        self.assertFalse(receipt['reserved'])
+        self.assertEqual(self.free(), 10)
+
+    def test_last_unit_cannot_be_reserved_by_second_order(self):
+        self.env['stock.quant']._update_available_quantity(self.item, self.warehouse.lot_stock_id, -9)
+        self.accept()
+        record, _ = self.accept(self.payload(order_id=10002), expected='review')
+        self.assertFalse(record.sale_id)
+        self.assertEqual(self.free(), 0)
+
+    def test_unapproved_mapping_has_no_sale(self):
+        self.mapping.approved = False
+        record, _ = self.accept(expected='review')
+        self.assertFalse(record.sale_id)
+
+    def test_zero_cost_has_no_sale(self):
+        self.item.standard_price = 0
+        record, _ = self.accept(expected='review')
+        self.assertFalse(record.sale_id)
+
+    def test_unit_multiplier_uses_odoo_unit(self):
+        self.store.action_pause()
+        self.mapping.units_per_woo = 2
+        self.store.action_enable()
+        record, _ = self.accept()
+        self.assertEqual(record.sale_id.order_line.product_uom_qty, 2)
+        self.assertEqual(record.sale_id.amount_total, 112.5)
+        self.assertEqual(self.free(), 8)
+
+    def test_cancel_unpaid_releases_reservation(self):
+        data = self.payload()
+        record, _ = self.accept(data)
+        data.update(status='cancelled', revision=2)
+        self.accept(data, expected='cancelled')
+        self.assertEqual(record.sale_id.state, 'cancel')
+        self.assertEqual(self.free(), 10)
+
+    def test_expiry_and_late_capture_require_review(self):
+        data = self.payload()
+        record, _ = self.accept(data)
+        record.hold_until = fields.Datetime.now() - timedelta(minutes=1)
+        record.with_user(self.service_user)._expire_pending()
+        self.assertEqual(record.state, 'cancelled')
+        self.assertEqual(self.free(), 10)
+        self.accept(self.capture(data), expected='review')
+        self.assertFalse(record.payment_id)
+
+    def test_captured_pending_never_expires(self):
+        data = self.capture(self.payload())
+        data['status'] = 'pending'
+        record, _ = self.accept(data)
+        record.hold_until = fields.Datetime.now() - timedelta(minutes=1)
+        record.with_user(self.service_user)._expire_pending()
+        self.assertEqual(record.sale_id.state, 'sale')
+        self.assertEqual(self.free(), 9)
+
+    def test_confirmed_commercial_edit_preserves_original_sale(self):
+        data = self.payload()
+        record, _ = self.accept(data)
+        data.update(revision=2, total='100')
+        data['lines'][0].update(subtotal='100', total='100')
+        self.accept(data, expected='review')
+        self.assertEqual(record.sale_id.amount_total, 112.5)
+        self.assertEqual(self.free(), 9)
+
+    def test_display_name_change_does_not_edit_odoo_product(self):
+        data = self.payload()
+        record, _ = self.accept(data)
+        data['revision'] = 2
+        data['lines'][0]['label'] = 'New marketing headline'
+        self.accept(data)
+        self.assertEqual(self.item.name, 'Synthetic Odoo master product')
+        self.assertEqual(self.free(), 9)
+
+    def test_historical_order_and_paused_connection_rejected(self):
+        with self.assertRaises(ReviewRequired):
+            self.service._accept(self.payload(created_at='2020-01-01T00:00:00Z'))
+        self.store.action_pause()
+        with self.assertRaises(ReviewRequired):
+            self.service._accept(self.payload())
+
+    def test_acceptance_cannot_be_bypassed_by_write(self):
+        self.store.action_pause()
+        self.store.acceptance_complete = False
+        with self.assertRaises(UserError):
+            self.store.write({'enabled': True})
+        self.assertFalse(self.store.enabled)
+
+    def test_cutover_permanent_and_service_cannot_reconfigure(self):
+        self.store.action_pause()
+        with self.assertRaises(UserError):
+            self.store.cutover_at = fields.Datetime.now()
+        with self.assertRaises(AccessError):
+            self.service.write({'auto_payments': True})
+
+    def test_gift_card_tender_is_held_without_creating_revenue(self):
+        record, _ = self.accept(self.payload(special_tender=True), expected='review')
+        self.assertFalse(record.sale_id)
+        self.assertFalse(record.payment_id)
+
+    def test_capture_invoice_reconciliation_and_retries(self):
+        self.gateway()
+        data = self.capture(self.payload())
+        record, _ = self.accept(data)
+        self.assertTrue(record.payment_id.move_id)
+        self.assertEqual(record.payment_id.move_id.state, 'posted')
+        self.assertEqual(sum(record.payment_id.move_id.line_ids.mapped('balance')), 0)
+        self.assertFalse(record.sale_id.invoice_ids)
+        payment = record.payment_id
+        self.deliver(record)
+        record.with_user(self.service_user)._accounting()
+        invoice = record.sale_id.invoice_ids
+        self.assertEqual(len(invoice), 1)
+        self.assertEqual(invoice.state, 'posted')
+        self.assertEqual(invoice.amount_residual, 0)
+        self.assertAlmostEqual(sum(invoice.line_ids.mapped('balance')), 0)
+        self.service._accept(data)
+        record.with_user(self.service_user)._accounting()
+        self.assertEqual(record.payment_id, payment)
+        self.assertEqual(record.sale_id.invoice_ids, invoice)
+
+    def test_captured_cancellation_preserves_accounting_and_stock(self):
+        self.gateway()
+        data = self.capture(self.payload())
+        record, _ = self.accept(data)
+        payment = record.payment_id
+        data.update(status='cancelled', revision=3)
+        self.accept(data, expected='review')
+        self.assertEqual(record.payment_id, payment)
+        self.assertEqual(record.sale_id.state, 'sale')
+        self.assertEqual(self.free(), 9)
+
+    def test_refund_does_not_restock_or_invent_credit_note(self):
+        self.gateway()
+        data = self.capture(self.payload())
+        record, _ = self.accept(data)
+        self.deliver(record)
+        record.with_user(self.service_user)._accounting()
+        original = record.sale_id.invoice_ids
+        data.update(status='refunded', revision=3,
+                    refunds=[{'id': 20001, 'amount': '112.50', 'created_at': data['created_at']}])
+        self.accept(data, expected='review')
+        self.assertEqual(record.sale_id.invoice_ids, original)
+        self.assertEqual(self.free(), 9)
+
+    def test_price_included_tax_posting_matches_gross(self):
+        self.gateway()
+        tax = self.env['account.tax'].create({
+            'name': 'Synthetic VAT 12.5%', 'amount': 12.5, 'amount_type': 'percent',
+            'type_tax_use': 'sale', 'company_id': self.company.id,
+            'price_include_override': 'tax_included'})
+        self.item.taxes_id = [Command.set(tax.ids)]
+        data = self.capture(self.payload(tax_total='12.50'))
+        data['lines'][0].update(subtotal='100', total='100', tax='12.50', subtotal_tax='12.50')
+        record, _ = self.accept(data)
+        self.assertEqual(record.sale_id.amount_tax, 12.5)
+        self.assertEqual(record.sale_id.amount_untaxed, 100)
+        self.deliver(record)
+        record.with_user(self.service_user)._accounting()
+        self.assertEqual(record.sale_id.invoice_ids.amount_tax, 12.5)
+        self.assertEqual(record.sale_id.invoice_ids.amount_residual, 0)
+
+    def test_tax_mismatch_rolls_back(self):
+        tax = self.env['account.tax'].create({
+            'name': 'Synthetic VAT', 'amount': 12.5, 'amount_type': 'percent',
+            'type_tax_use': 'sale', 'company_id': self.company.id,
+            'price_include_override': 'tax_included'})
+        self.item.taxes_id = [Command.set(tax.ids)]
+        record, _ = self.accept(expected='review')
+        self.assertFalse(record.sale_id)
+        self.assertEqual(self.free(), 10)
+
+    def test_registered_customer_reuses_master_without_overwriting_it(self):
+        data = self.payload()
+        first, _ = self.accept(data)
+        master = first.sale_id.partner_id
+        old_name = master.name
+        data.update(order_id=10002)
+        data['billing']['first_name'] = 'Different delivery contact'
+        second, _ = self.accept(data)
+        self.assertEqual(second.sale_id.partner_id, master)
+        self.assertEqual(master.name, old_name)
+        self.assertNotEqual(first.sale_id.partner_invoice_id, second.sale_id.partner_invoice_id)
+
+    def test_warehouse_change_moves_only_untouched_reservations(self):
+        record, _ = self.accept()
+        self.env['stock.quant']._update_available_quantity(self.item, self.second_warehouse.lot_stock_id, 2)
+        record.target_warehouse_id = self.second_warehouse
+        record.action_change_warehouse()
+        self.assertEqual(record.sale_id.warehouse_id, self.second_warehouse)
+        self.assertEqual(self.free(), 10)
+        self.assertEqual(self.free(warehouse=self.second_warehouse), 1)
+
+    def test_warehouse_failure_preserves_original_reservation(self):
+        record, _ = self.accept()
+        record.target_warehouse_id = self.second_warehouse
+        with self.assertRaises(UserError), self.env.cr.savepoint():
+            record.action_change_warehouse()
+        self.assertEqual(record.sale_id.warehouse_id, self.warehouse)
+        self.assertEqual(self.free(), 9)
+
+    def test_native_kit_reserves_components_once(self):
+        kit = self.item.copy({'name': 'Synthetic native kit', 'standard_price': 0})
+        self.env['mrp.bom'].create({
+            'product_tmpl_id': kit.product_tmpl_id.id, 'product_id': kit.id,
+            'type': 'phantom', 'product_qty': 1, 'company_id': self.company.id,
+            'bom_line_ids': [Command.create({'product_id': self.item2.id, 'product_qty': 3})]})
+        self.store.action_pause()
+        self.mapping.product_id = kit
+        self.store.action_enable()
+        record, receipt = self.accept()
+        self.assertTrue(receipt['reserved'])
+        self.assertEqual(record.sale_id.picking_ids.move_ids.product_id, self.item2)
+        self.assertEqual(self.free(self.item2), 27)
+        self.assertEqual(self.free(self.item), 10)
+
+    def test_stock_snapshot_contains_only_identity_and_availability(self):
+        self.accept()
+        first = self.service._stock_payload()
+        second = self.service._stock_payload()
+        self.assertGreater(second['sequence'], first['sequence'])
+        self.assertEqual(first['products'][0]['quantity'], 9)
+        self.assertEqual(set(first['products'][0]),
+                         {'product_id', 'variation_id', 'odoo_product_id', 'approved', 'quantity'})
+
+    def test_cron_methods_reject_non_worker_call(self):
+        with self.assertRaises(ReviewRequired):
+            self.service._cron_sync()
+        with self.assertRaises(ReviewRequired):
+            self.env['immortelle.woo.dispatch']._cron_dispatch()
+
+    def test_dispatch_requires_matching_ack_and_retries(self):
+        self.service._enqueue_stock()
+        job = self.store.dispatch_ids
+        response = Mock()
+        response.json.return_value = {'sequence': job.sequence + 1}
+        cron = self.env.ref('immortelle_woo_bridge.cron_website_dispatch')
+        with patch('odoo.addons.immortelle_woo_bridge.models.dispatch.requests.post', return_value=response), \
+                patch.object(type(self.env['ir.cron']), '_commit_progress', return_value=60):
+            self.env['immortelle.woo.dispatch'].with_context(cron_id=cron.id)._cron_dispatch()
+        self.assertEqual(job.state, 'pending')
+        self.assertEqual(job.attempts, 1)
+        self.assertFalse(self.store.last_stock_at)
+        job.next_attempt = fields.Datetime.now() - timedelta(seconds=1)
+        response.json.return_value = {'sequence': job.sequence}
+        with patch('odoo.addons.immortelle_woo_bridge.models.dispatch.requests.post', return_value=response) as http, \
+                patch.object(type(self.env['ir.cron']), '_commit_progress', return_value=60):
+            self.env['immortelle.woo.dispatch'].with_context(cron_id=cron.id)._cron_dispatch()
+        self.assertEqual(job.state, 'done')
+        self.assertEqual(job.attempts, 2)
+        self.assertEqual(self.store.last_ack_sequence, job.sequence)
+        self.assertEqual(http.call_args.args[0], 'https://store.example.invalid/wp-json/immortelle-bridge/v1/stock')
+        self.assertFalse(http.call_args.kwargs['allow_redirects'])
+
+    def test_dispatch_supersedes_old_snapshot(self):
+        self.service._enqueue_stock()
+        old = self.store.dispatch_ids
+        self.service._enqueue_stock()
+        new = self.store.dispatch_ids - old
+        response = Mock()
+        response.json.return_value = {'sequence': new.sequence}
+        cron = self.env.ref('immortelle_woo_bridge.cron_website_dispatch')
+        with patch('odoo.addons.immortelle_woo_bridge.models.dispatch.requests.post', return_value=response) as http, \
+                patch.object(type(self.env['ir.cron']), '_commit_progress', return_value=60):
+            self.env['immortelle.woo.dispatch'].with_context(cron_id=cron.id)._cron_dispatch()
+        self.assertEqual(old.state, 'superseded')
+        self.assertEqual(new.state, 'done')
+        self.assertEqual(http.call_count, 1)

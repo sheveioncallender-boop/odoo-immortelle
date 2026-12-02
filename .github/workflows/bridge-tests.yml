@@ -1,0 +1,84 @@
+name: Bridge transaction tests
+
+on:
+  push:
+    branches: [19.0-integration]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bridge-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  odoo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: odoo_test
+          POSTGRES_PASSWORD: disposable_ci_only
+          POSTGRES_DB: postgres
+        ports: [5432:5432]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: bridge
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: odoo/odoo
+          ref: 4056fa8036ddad11c898cd775b7fa21ba4f8a5de
+          path: odoo
+          persist-credentials: false
+      - name: Install isolated runtime
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-venv python3-dev libldap2-dev libsasl2-dev libpq-dev libxml2-dev libxslt1-dev
+          python3 -m venv .venv
+          .venv/bin/pip install -r odoo/requirements.txt
+      - name: Protocol checks
+        run: .venv/bin/python bridge/scripts/check.py
+      - name: Native Odoo transaction tests
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: 5432
+          PGUSER: odoo_test
+          PGPASSWORD: disposable_ci_only
+        run: |
+          set -o pipefail
+          .venv/bin/python odoo/odoo-bin --addons-path=odoo/addons,bridge --database=immortelle_bridge_ci --db_host=127.0.0.1 --db_port=5432 --db_user=odoo_test --db_password=disposable_ci_only --init=immortelle_woo_bridge --without-demo=all --test-enable --test-tags=/immortelle_woo_bridge --stop-after-init --workers=0 --max-cron-threads=0 --http-interface=127.0.0.1 --log-level=test 2>&1 | tee odoo-tests.log
+          python3 bridge/scripts/assert-odoo-tests.py odoo-tests.log
+      - name: Verify module upgrade
+        env:
+          PGPASSWORD: disposable_ci_only
+        run: |
+          set -o pipefail
+          .venv/bin/python odoo/odoo-bin --addons-path=odoo/addons,bridge --database=immortelle_bridge_ci --db_host=127.0.0.1 --db_port=5432 --db_user=odoo_test --db_password=disposable_ci_only --update=immortelle_woo_bridge --stop-after-init --workers=0 --max-cron-threads=0 --http-interface=127.0.0.1 2>&1 | tee odoo-upgrade.log
+      - name: Preserve synthetic test logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: odoo-transaction-test-logs
+          path: '*.log'
+          retention-days: 14
+
+  php:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: npm ci
+      - run: node scripts/check-php.mjs
