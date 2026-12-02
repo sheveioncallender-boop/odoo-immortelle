@@ -614,3 +614,30 @@ class TestBridgeTransactions(AccountTestInvoicingCommon):
         self.assertEqual(payload['products'][0]['quantity'], 12)
         self.assertNotIn('bom', json.dumps(payload))
         self.assertEqual(len(payload['products']), 1)
+
+    def test_ttd_capture_and_invoice_use_odoo_exchange_rate(self):
+        # Deliberately synthetic rate, never a proposed production exchange rate.
+        ttd = self.env.ref('base.TTD')
+        ttd.active = True
+        self.env['res.currency.rate'].create({
+            'currency_id': ttd.id, 'company_id': self.company.id,
+            'name': fields.Date.today(), 'rate': 6.8})
+        pricelist = self.env['product.pricelist'].create({
+            'name': 'Synthetic TTD', 'currency_id': ttd.id, 'company_id': self.company.id})
+        self.store.pricelist_ids = [Command.link(pricelist.id)]
+        self.env['immortelle.woo.gateway'].create({
+            'store_id': self.store.id, 'code': 'stripe', 'currency_id': ttd.id,
+            'journal_id': self.bank.id, 'method_line_id': self.method.id, 'approved': True})
+        self.store.write({'auto_payments': True, 'auto_invoices': True})
+        data = self.capture(self.payload(currency='TTD', total='680.00'))
+        data['lines'][0].update(subtotal='680.00', total='680.00')
+        record, _ = self.accept(data)
+        self.assertEqual(record.payment_id.amount, 680)
+        self.assertEqual(record.payment_id.currency_id, ttd)
+        self.assertAlmostEqual(sum(record.payment_id.move_id.line_ids.mapped('debit')), 100)
+        self.deliver(record)
+        record.with_user(self.service_user)._accounting()
+        invoice = record.sale_id.invoice_ids
+        self.assertEqual(invoice.amount_total, 680)
+        self.assertEqual(invoice.amount_residual, 0)
+        self.assertEqual(invoice.currency_id, ttd)
