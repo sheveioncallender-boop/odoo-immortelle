@@ -50,7 +50,12 @@ class TestBridgeTransactions(AccountTestInvoicingCommon):
             list_price=112.5, standard_price=40, taxes_id=[Command.clear()],
             company_id=cls.company.id,
         )
-        cls.item2 = cls.item.copy({'name': 'Synthetic component', 'default_code': 'SYNTHETIC-002'})
+        cls.item2 = cls._create_product(
+            name='Synthetic component', default_code='SYNTHETIC-002',
+            is_storable=True, type='consu', invoice_policy='delivery',
+            list_price=30, standard_price=10, taxes_id=[Command.clear()],
+            company_id=cls.company.id,
+        )
         cls.env['stock.quant']._update_available_quantity(cls.item, cls.warehouse.lot_stock_id, 10)
         cls.env['stock.quant']._update_available_quantity(cls.item2, cls.warehouse.lot_stock_id, 30)
         cls.pricelist = cls.env['product.pricelist'].create({
@@ -379,7 +384,9 @@ class TestBridgeTransactions(AccountTestInvoicingCommon):
         self.assertEqual(self.free(), 9)
 
     def test_native_kit_reserves_components_once(self):
-        kit = self.item.copy({'name': 'Synthetic native kit', 'standard_price': 0})
+        kit = self._create_product(name='Synthetic native kit', is_storable=True,
+                                   type='consu', invoice_policy='delivery', standard_price=0,
+                                   taxes_id=[Command.clear()], company_id=self.company.id)
         self.env['mrp.bom'].create({
             'product_tmpl_id': kit.product_tmpl_id.id, 'product_id': kit.id,
             'type': 'phantom', 'product_qty': 1, 'company_id': self.company.id,
@@ -445,3 +452,107 @@ class TestBridgeTransactions(AccountTestInvoicingCommon):
         self.assertEqual(old.state, 'superseded')
         self.assertEqual(new.state, 'done')
         self.assertEqual(http.call_count, 1)
+
+    def test_mapping_unit_must_respect_odoo_rounding(self):
+        self.store.action_pause()
+        with self.assertRaises(ValidationError), self.env.cr.savepoint():
+            self.mapping.units_per_woo = 0.5
+
+    def test_approved_mapping_cannot_lose_its_evidence(self):
+        with self.assertRaises(ValidationError), self.env.cr.savepoint():
+            self.mapping.evidence = False
+
+    def test_delivery_in_progress_blocks_warehouse_change(self):
+        record, _ = self.accept()
+        record.sale_id.picking_ids.move_ids.picked = True
+        record.target_warehouse_id = self.second_warehouse
+        with self.assertRaises(UserError):
+            record.action_change_warehouse()
+        self.assertEqual(self.free(), 9)
+
+    def test_mapped_shipping_and_discount_reconcile(self):
+        service = self._create_product(name='Synthetic shipping', type='service',
+                                       invoice_policy='order', taxes_id=[Command.clear()])
+        self.store.shipping_product_id = service
+        data = self.payload(total='110.00', discount_total='12.50', shipping_lines=[{
+            'id': 2, 'method': 'flat_rate', 'instance_id': 1,
+            'label': 'Synthetic delivery', 'total': '10.00', 'tax': '0'}])
+        data['lines'][0]['total'] = '100.00'
+        record, _ = self.accept(data)
+        self.assertEqual(record.sale_id.amount_total, 110)
+        self.assertEqual(record.sale_id.order_line.filtered(lambda line: line.product_id == service).price_unit, 10)
+        self.assertEqual(self.item.list_price, 112.5)
+
+    def test_export_needs_explicit_fiscal_position(self):
+        data = self.payload()
+        data['shipping']['country'] = 'US'
+        record, _ = self.accept(data, expected='review')
+        self.assertFalse(record.sale_id)
+        fp = self.env['account.fiscal.position'].create({
+            'name': 'Synthetic export policy', 'company_id': self.company.id})
+        self.store.export_fiscal_position_id = fp
+        data['revision'] = 2
+        record, _ = self.accept(data)
+        self.assertEqual(record.sale_id.fiscal_position_id, fp)
+
+    def test_cash_on_delivery_does_not_become_gateway_cash(self):
+        self.gateway()
+        data = self.payload(status='on-hold')
+        data['payment']['gateway'] = 'cod'
+        record, _ = self.accept(data)
+        self.assertFalse(record.payment_id)
+        self.assertFalse(record.hold_until)
+
+    def test_changed_capture_keeps_original_receipt(self):
+        self.gateway()
+        data = self.capture(self.payload())
+        record, _ = self.accept(data)
+        original = record.payment_id
+        data['revision'] = 3
+        data['payment']['transaction_id'] = 'different_capture'
+        self.accept(data, expected='review')
+        self.assertEqual(record.payment_id, original)
+
+    def test_accounting_failure_does_not_erase_valid_reservation(self):
+        self.store.auto_payments = True
+        data = self.payload()
+        record, _ = self.accept(data)
+        sale = record.sale_id
+        self.accept(self.capture(data), expected='review')
+        self.assertEqual(record.sale_id, sale)
+        self.assertEqual(self.free(), 9)
+        self.assertFalse(record.payment_id)
+
+    def test_reconciliation_cron_uses_service_rights_and_queues_stock(self):
+        record, _ = self.accept()
+        record.hold_until = fields.Datetime.now() - timedelta(minutes=1)
+        cron = self.env.ref('immortelle_woo_bridge.cron_website_sync')
+        with patch.object(type(self.env['ir.cron']), '_commit_progress', return_value=60), \
+                patch.object(type(self.env['immortelle.woo.dispatch']), '_cron_dispatch'):
+            self.env['immortelle.woo.store'].with_context(cron_id=cron.id)._cron_sync()
+        self.assertEqual(record.state, 'cancelled')
+        self.assertEqual(len(self.store.dispatch_ids), 1)
+        self.assertEqual(json.loads(self.store.dispatch_ids.body)['products'][0]['quantity'], 10)
+
+    def test_capture_reference_cannot_pay_two_orders(self):
+        self.gateway()
+        first, _ = self.accept(self.capture(self.payload()))
+        second, _ = self.accept(self.capture(self.payload(order_id=10002)), expected='review')
+        self.assertTrue(first.payment_id)
+        self.assertFalse(second.payment_id)
+        self.assertEqual(self.env['account.payment'].search_count([
+            ('memo', 'ilike', 'synthetic_capture_1')]), 1)
+
+    def test_service_cannot_approve_or_remap_catalog(self):
+        with self.assertRaises(AccessError):
+            self.mapping.with_user(self.service_user).write({'approved': False})
+
+    def test_ambiguous_email_requires_review_without_new_customer(self):
+        self.env['res.partner'].create([
+            {'name': 'Synthetic duplicate one', 'email': 'synthetic@example.invalid', 'type': 'contact'},
+            {'name': 'Synthetic duplicate two', 'email': 'synthetic@example.invalid', 'type': 'contact'},
+        ])
+        before = self.env['res.partner'].search_count([('email', '=', 'synthetic@example.invalid')])
+        record, _ = self.accept(expected='review')
+        self.assertFalse(record.sale_id)
+        self.assertEqual(self.env['res.partner'].search_count([('email', '=', 'synthetic@example.invalid')]), before)
