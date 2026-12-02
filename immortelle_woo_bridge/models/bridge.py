@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 from odoo import api, fields, models, _
 from odoo.exceptions import UserError, ValidationError
 from odoo.fields import Command
+from odoo.tools.float_utils import float_compare, float_round
 
 from ..core import (ReviewRequired, canonical, commercial_fingerprint, money,
                     revision_action, utc, validate_order)
@@ -93,6 +94,14 @@ class BridgeStore(models.Model):
             raise UserError('This release requires the verified one-step delivery warehouse.')
         if self.user_id.id in (1, 2):
             raise UserError('Use a dedicated integration user, not Administrator.')
+        service = self.with_user(self.user_id).with_company(self.company_id)
+        for model, operation in [('res.partner', 'create'), ('sale.order', 'create'),
+                                 ('sale.order.line', 'create'), ('stock.picking', 'write')]:
+            service.env[model].check_access(operation)
+        if self.auto_payments:
+            service.env['account.payment'].check_access('create')
+        if self.auto_invoices:
+            service.env['account.move'].check_access('create')
 
     def action_enable(self):
         self._readiness()
@@ -162,6 +171,8 @@ class BridgeStore(models.Model):
             raise ReviewRequired('Product belongs to a different company')
         if not result.product_id.is_storable:
             raise ReviewRequired('Only physical products and native inventory kits are enabled in this release')
+        if not result._units_compatible():
+            raise ReviewRequired('Website unit conversion exceeds Odoo quantity precision')
         if result.product_id.standard_price <= 0 and not result.product_id.is_kits:
             raise ReviewRequired('Product cost must be resolved before automatic website fulfilment')
         return result
@@ -172,15 +183,19 @@ class BridgeStore(models.Model):
         entries = []
         for mapping in self.mapping_ids:
             product = mapping.product_id.with_company(self.company_id).with_context(location=self.warehouse_id.lot_stock_id.id)
-            available = mapping.approved and product.active and product.sale_ok and product.is_storable and (product.standard_price > 0 or product.is_kits)
+            available = mapping.approved and mapping._units_compatible() and product.active and product.sale_ok and product.is_storable and (product.standard_price > 0 or product.is_kits)
             qty = max(0, math.floor(product.free_qty / mapping.units_per_woo) - self.buffer_units) if available else 0
             entries.append({'product_id': mapping.woo_product_id, 'variation_id': mapping.woo_variation_id,
                             'odoo_product_id': product.id, 'approved': bool(available), 'quantity': qty})
         # This is a stock-only API. Names, prices, descriptions and SKUs are intentionally absent.
         # PostgreSQL sequence values survive rollback, including an uncertain HTTP response.
-        revision = int(self.env['ir.sequence'].sudo().next_by_code('immortelle.woo.stock'))
+        # Use the installed sequence directly: next_by_code applies a company
+        # filter and can return False for a different company, yielding revision 0.
+        revision = int(self.env.ref('immortelle_woo_bridge.stock_sequence').sudo()._next())
+        if revision <= 0:
+            raise ReviewRequired('Stock revision sequence is not configured correctly')
         self.sudo().write({'stock_sequence': revision})
-        return {'schema': 2, 'sequence': self.stock_sequence, 'products': entries, 'generated_at': fields.Datetime.now().isoformat() + 'Z'}
+        return {'schema': 2, 'sequence': revision, 'products': entries, 'generated_at': fields.Datetime.now().isoformat() + 'Z'}
 
     def _enqueue_stock(self):
         payload = self._stock_payload()
@@ -232,11 +247,20 @@ class BridgeMapping(models.Model):
     evidence = fields.Text(help='Size / scent / colour verification and recipe review.')
     _external_unique = models.Constraint('UNIQUE(store_id, woo_product_id, woo_variation_id)', 'Website variant already mapped.')
 
-    @api.constrains('woo_product_id', 'woo_variation_id', 'units_per_woo', 'approved', 'product_id')
+    def _units_compatible(self):
+        self.ensure_one()
+        if not math.isfinite(self.units_per_woo) or self.units_per_woo <= 0:
+            return False
+        rounded = float_round(self.units_per_woo, precision_rounding=self.product_id.uom_id.rounding)
+        return math.isclose(self.units_per_woo, rounded, rel_tol=0, abs_tol=1e-9)
+
+    @api.constrains('woo_product_id', 'woo_variation_id', 'units_per_woo', 'approved', 'product_id', 'evidence')
     def _validate(self):
         for record in self:
             if record.woo_product_id <= 0 or record.woo_variation_id < 0 or not math.isfinite(record.units_per_woo) or record.units_per_woo <= 0:
                 raise ValidationError('Invalid variant IDs or unit conversion')
+            if not record._units_compatible():
+                raise ValidationError('Website unit conversion must respect Odoo quantity precision.')
             if record.approved and (not record.evidence or not record.product_id.active or not record.product_id.sale_ok):
                 raise ValidationError('Only active, saleable and evidenced mappings may be approved.')
 
@@ -446,6 +470,10 @@ class BridgeOrder(models.Model):
                 raise ReviewRequired('Offline payment needs bank / cash receipt verification in Odoo')
             if not payment.get('transaction_id') or not payment.get('paid_at'):
                 raise ReviewRequired('Capture lacks transaction reference or paid date')
+            reference = payment['gateway'] + ':' + payment['transaction_id']
+            if self.search_count([('store_id', '=', self.store_id.id),
+                                  ('transaction_ref', '=', reference), ('id', '!=', self.id)], limit=1):
+                raise ReviewRequired('This captured payment is already linked to another website order')
             gateway = self.store_id.gateway_ids.filtered(lambda g: g.approved and g.code == payment['gateway'] and g.currency_id == self.sale_id.currency_id)
             if len(gateway) != 1:
                 raise ReviewRequired('Payment gateway clearing journal is not approved for this currency')
@@ -457,11 +485,16 @@ class BridgeOrder(models.Model):
                 'date': utc(payment['paid_at']).date(), 'memo': 'WOO-%s / %s' % (self.woo_number, payment['transaction_id']),
             })
             receipt.action_post()
-            self.write({'payment_id': receipt.id, 'transaction_ref': payment['gateway'] + ':' + payment['transaction_id']})
+            self.write({'payment_id': receipt.id, 'transaction_ref': reference})
         deliveries = self.sale_id.picking_ids.filtered(lambda p: p.picking_type_id.code == 'outgoing' and p.state != 'cancel')
         fully_delivered = bool(deliveries) and all(p.state == 'done' for p in deliveries)
         invoices = self.sale_id.invoice_ids.filtered(lambda i: i.move_type == 'out_invoice' and i.state != 'cancel')
         if fully_delivered and self.store_id.auto_invoices and not invoices:
+            physical_lines = self.sale_id.order_line.filtered(lambda line: line.product_id.is_storable)
+            if any(float_compare(line.qty_delivered, line.product_uom_qty,
+                                 precision_rounding=line.product_uom_id.rounding) < 0
+                   for line in physical_lines):
+                raise ReviewRequired('Delivery was closed short; review unshipped quantities before invoicing')
             invoices = self.sale_id.with_context(**QUIET)._create_invoices()
             if len(invoices) != 1 or self.sale_id.currency_id.compare_amounts(invoices.amount_total, self.sale_id.amount_total) != 0:
                 raise ReviewRequired('Invoice total differs from the confirmed order')
@@ -490,7 +523,8 @@ class BridgeOrder(models.Model):
             if sale.invoice_ids or sale.picking_ids.filtered(lambda p: p.state == 'done'):
                 raise UserError('Use native transfer / return workflows after delivery or invoicing.')
             moves = sale.picking_ids.move_ids
-            if moves.filtered(lambda m: m.picked or m.created_production_id or m.created_purchase_line_ids):
+            if moves.filtered(lambda m: m.picked or m.created_production_id or
+                              ('created_purchase_line_ids' in m._fields and m.created_purchase_line_ids)):
                 raise UserError('Work or procurement has started. Review its linked documents first.')
             sale.with_context(disable_cancel_warning=True).action_cancel()
             sale.action_draft()

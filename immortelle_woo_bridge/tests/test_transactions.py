@@ -38,7 +38,7 @@ class TestBridgeTransactions(AccountTestInvoicingCommon):
         cls.second_warehouse.out_type_id.reservation_method = 'at_confirm'
         cls.service_user = new_test_user(
             cls.env, login='synthetic_bridge_service',
-            groups='base.group_user,immortelle_woo_bridge.group_bridge_service,'
+            groups='base.group_user,base.group_partner_manager,immortelle_woo_bridge.group_bridge_service,'
                    'sales_team.group_sale_salesman_all_leads,stock.group_stock_user,'
                    'mrp.group_mrp_user,account.group_account_user',
             company_id=cls.company.id,
@@ -427,7 +427,7 @@ class TestBridgeTransactions(AccountTestInvoicingCommon):
         self.assertEqual(job.state, 'pending')
         self.assertEqual(job.attempts, 1)
         self.assertFalse(self.store.last_stock_at)
-        job.next_attempt = fields.Datetime.now() - timedelta(seconds=1)
+        job.with_user(self.service_user).next_attempt = fields.Datetime.now() - timedelta(seconds=1)
         response.json.return_value = {'sequence': job.sequence}
         with patch('odoo.addons.immortelle_woo_bridge.models.dispatch.requests.post', return_value=response) as http, \
                 patch.object(type(self.env['ir.cron']), '_commit_progress', return_value=60):
@@ -456,7 +456,7 @@ class TestBridgeTransactions(AccountTestInvoicingCommon):
     def test_mapping_unit_must_respect_odoo_rounding(self):
         self.store.action_pause()
         with self.assertRaises(ValidationError), self.env.cr.savepoint():
-            self.mapping.units_per_woo = 0.5
+            self.mapping.units_per_woo = self.item.uom_id.rounding / 2
 
     def test_approved_mapping_cannot_lose_its_evidence(self):
         with self.assertRaises(ValidationError), self.env.cr.savepoint():
@@ -556,3 +556,18 @@ class TestBridgeTransactions(AccountTestInvoicingCommon):
         record, _ = self.accept(expected='review')
         self.assertFalse(record.sale_id)
         self.assertEqual(self.env['res.partner'].search_count([('email', '=', 'synthetic@example.invalid')]), before)
+
+    def test_cancelled_short_delivery_never_invoices_unshipped_units(self):
+        self.gateway()
+        self.item.invoice_policy = 'order'
+        data = self.capture(self.payload(total='225.00'))
+        data['lines'][0].update(quantity='2', subtotal='225.00', total='225.00')
+        record, _ = self.accept(data)
+        picking = record.sale_id.picking_ids
+        picking.move_ids.write({'quantity': 1, 'picked': True})
+        picking.with_context(skip_backorder=True, picking_ids_not_to_backorder=picking.ids).button_validate()
+        self.assertEqual(picking.state, 'done')
+        self.assertEqual(record.sale_id.order_line.qty_delivered, 1)
+        with self.assertRaises(ReviewRequired), self.env.cr.savepoint():
+            record.with_user(self.service_user)._accounting()
+        self.assertFalse(record.sale_id.invoice_ids)
