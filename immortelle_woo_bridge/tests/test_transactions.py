@@ -765,7 +765,7 @@ class TestBridgeTransactions(AccountTestInvoicingCommon):
         main_company = self.env.ref('base.main_company')
         warehouse = self.env['stock.warehouse'].sudo().search([('company_id', '=', main_company.id)], limit=1)
         self.service_user.company_ids = [Command.link(main_company.id)]
-        store = self.env['immortelle.woo.store'].create({
+        store = self.env['immortelle.woo.store'].sudo().create({
             'name': 'Forbidden main-company validation', 'key': 'validation_main',
             'website_url': 'https://store.example.invalid', 'validation_mode': True,
             'company_id': main_company.id, 'warehouse_id': warehouse.id, 'user_id': self.service_user.id,
@@ -776,3 +776,19 @@ class TestBridgeTransactions(AccountTestInvoicingCommon):
         with self.assertRaisesRegex(UserError, 'main business company'):
             store.action_enable()
         self.assertFalse(store.enabled)
+
+
+    def test_revoked_validation_scope_stops_queued_http(self):
+        store = self.validation_store()
+        store.action_enable()
+        store._enqueue_stock()
+        job = store.dispatch_ids
+        os.environ.pop('IMMORTELLE_WOO_VALIDATION_SCOPE')
+        cron = self.env.ref('immortelle_woo_bridge.cron_website_dispatch')
+        with patch('odoo.addons.immortelle_woo_bridge.models.dispatch.requests.post') as http, \
+                patch.object(type(self.env['ir.cron']), '_commit_progress', return_value=60):
+            self.env['immortelle.woo.dispatch'].with_context(cron_id=cron.id)._cron_dispatch()
+        http.assert_not_called()
+        self.assertEqual(job.state, 'pending')
+        self.assertEqual(job.attempts, 1)
+        self.assertEqual(job.last_error, 'UserError')

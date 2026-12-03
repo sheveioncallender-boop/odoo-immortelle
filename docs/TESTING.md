@@ -41,7 +41,7 @@ BOM tests confirm that selling finished goods preserves the recipe and does not 
 
 ## Required next checks
 
-The 0.3 development patch adds isolated unpaid validation and a pinned WordPress connection identity. Its local PHP suite now passes **66 assertions** and the native suite includes **10 new isolation cases**; record the new CI result before deploying it. This development work does not alter the 0.2.1 deployment evidence above.
+The 0.3 development patch adds isolated unpaid validation and a pinned WordPress connection identity. Its local PHP suite now passes **66 assertions** and the native suite includes **11 new isolation cases**; record the new CI result before deploying it. This development work does not alter the 0.2.1 deployment evidence above.
 
 1. Validate the actual deployment's dedicated service account, company scope and scheduled worker configuration. Native field constraints, service operations, upgrade and accounting now pass in disposable CI; HTTP and the cron commit boundary still require a connected test.
 2. Verify and configure the controlled validation mode without falsely certifying the production acceptance gate. Distinguish staging and production identities, destinations and order streams; follow `VALIDATION.md`.
