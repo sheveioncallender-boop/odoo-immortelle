@@ -98,9 +98,10 @@ class BridgeStore(models.Model):
 
     def _readiness(self):
         self.ensure_one()
+        self._check_validation_scope()
         if len(self._secret()) < 32:
             raise UserError('Set the shared secret in the server environment first.')
-        if not self.acceptance_complete or self.tax_policy == 'review' or not self.cutover_at:
+        if (not self.acceptance_complete and not self.validation_mode) or self.tax_policy == 'review' or not self.cutover_at:
             raise UserError('Staging acceptance, tax policy and cutover time are required.')
         if not self.mapping_ids.filtered('approved') or not self.pricelist_ids:
             raise UserError('Approve product mappings and currency pricelists first.')
@@ -134,18 +135,21 @@ class BridgeStore(models.Model):
         return super().create(vals_list)
 
     def write(self, vals):
-        protected = {'cutover_at', 'key', 'company_id', 'warehouse_id', 'website_url', 'user_id'}
+        protected = {'cutover_at', 'key', 'company_id', 'warehouse_id', 'website_url', 'user_id', 'validation_mode', 'secret_env'}
         if protected.intersection(vals) and any(self.mapped('enabled')):
             raise UserError('Pause the connection before changing its scope.')
         if 'commissioned' in vals and not vals['commissioned'] and any(self.mapped('commissioned')):
             raise UserError('The activation history cannot be reset.')
-        if {'cutover_at', 'key', 'company_id'}.intersection(vals) and any(self.mapped('commissioned')):
+        if {'cutover_at', 'key', 'company_id', 'validation_mode'}.intersection(vals) and any(self.mapped('commissioned')):
             raise UserError('The original activation boundary and store identity are permanent. Historical imports require a separate reconciliation workflow.')
         with self.env.cr.savepoint():
             result = super().write(dict(vals, commissioned=True) if vals.get('enabled') else vals)
             if vals.get('enabled'):
                 for store in self:
                     store._readiness()
+            elif {'auto_payments', 'auto_invoices', 'acceptance_complete', 'pricelist_ids'}.intersection(vals):
+                for store in self.filtered(lambda record: record.enabled and record.validation_mode):
+                    store._check_validation_scope()
         return result
 
     def _accept(self, payload):
@@ -154,6 +158,7 @@ class BridgeStore(models.Model):
         self._lock()
         if not self.enabled:
             raise ReviewRequired('Connection is paused')
+        self._check_validation_scope(payload)
         if utc(payload['created_at']) < self.cutover_at:
             raise ReviewRequired('Historical order is outside the activation boundary')
         orders = self.env['immortelle.woo.order']
@@ -197,6 +202,7 @@ class BridgeStore(models.Model):
     def _stock_payload(self):
         self.ensure_one()
         self._lock()
+        self._check_validation_scope()
         entries = []
         for mapping in self.mapping_ids:
             product = mapping.product_id.with_company(self.company_id).with_context(location=self.warehouse_id.lot_stock_id.id)

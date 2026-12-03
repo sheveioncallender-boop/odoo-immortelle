@@ -3,6 +3,7 @@ import time
 
 from odoo import http
 from odoo.http import request
+from odoo.exceptions import UserError, ValidationError
 from ..core import MAX_BODY, ReviewRequired, verify_signature
 from ..models.bridge import QUIET
 
@@ -25,5 +26,5 @@ class BridgeController(http.Controller):
             scoped = store.with_user(store.user_id).with_company(store.company_id).with_context(allowed_company_ids=[store.company_id.id], **QUIET)
             result = scoped._accept(payload)
             return request.make_json_response(result, headers=[('Cache-Control', 'no-store')])
-        except (ReviewRequired, ValueError, TypeError) as exc:
+        except (ReviewRequired, ValueError, TypeError, UserError, ValidationError) as exc:
             return request.make_json_response({'error': 'review_required', 'message': str(exc)[:300]}, status=422)

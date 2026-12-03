@@ -5,7 +5,6 @@ final class IMB_Bridge {
     const GROUP = 'immortelle-odoo';
     const HOOK = 'imb_send_order';
     const REPAIR = 'imb_repair_queue';
-    const PATH = '/immortelle_bridge/v1/immortelle/order';
     const URL = 'https://shop.immortellett.com';
     private static array $changed_orders = [];
 
@@ -56,8 +55,31 @@ final class IMB_Bridge {
     }
 
     private static function settings() { return get_option('imb_settings', []); }
-    private static function enabled() { return !empty(self::settings()['enabled']); }
-    private static function authoritative() { return self::enabled() || (bool) get_option('imb_commissioned', false); }
+    private static function enabled() {
+        if (empty(self::settings()['enabled'])) { return false; }
+        try { return get_option('imb_connection_scope', []) === self::connection_scope(); }
+        catch (Throwable $error) { return false; }
+    }
+    private static function authoritative() { return !empty(self::settings()['enabled']) || (bool) get_option('imb_commissioned', false); }
+    private static function validation_mode() { return defined('IMMORTELLE_ODOO_VALIDATION') && IMMORTELLE_ODOO_VALIDATION === true; }
+    private static function connection_scope() {
+        $validation = self::validation_mode();
+        $key = defined('IMMORTELLE_ODOO_STORE_KEY') ? IMMORTELLE_ODOO_STORE_KEY : 'immortelle';
+        $site = defined('IMMORTELLE_WOO_SITE_URL') ? rtrim(IMMORTELLE_WOO_SITE_URL, '/') : 'https://immortellett.com';
+        if (!is_string($key) || !preg_match('/^[a-z0-9_-]{1,40}$/D', $key) ||
+            str_starts_with($key, 'validation_') !== $validation) {
+            throw new RuntimeException('Connection key does not match the configured operating mode');
+        }
+        $parts = wp_parse_url($site);
+        if (($parts['scheme'] ?? '') !== 'https' || empty($parts['host']) || isset($parts['user']) || isset($parts['query']) || isset($parts['fragment']) ||
+            !empty($parts['path']) || (isset($parts['port']) && $parts['port'] !== 443) || rtrim(home_url('/'), '/') !== $site) {
+            throw new RuntimeException('This website does not match its pinned connection address');
+        }
+        if (($validation && wp_get_environment_type() !== 'staging') || (!$validation && wp_get_environment_type() !== 'production')) {
+            throw new RuntimeException('Connection mode does not match the WordPress environment');
+        }
+        return ['site_url' => $site, 'odoo_url' => self::base_url(), 'key' => $key, 'validation' => $validation];
+    }
     private static function base_url() {
         $url = defined('IMMORTELLE_ODOO_BASE_URL') ? rtrim(IMMORTELLE_ODOO_BASE_URL, '/') : self::URL;
         $host = defined('IMMORTELLE_ODOO_ALLOWED_HOST') ? IMMORTELLE_ODOO_ALLOWED_HOST : 'shop.immortellett.com';
@@ -116,6 +138,13 @@ final class IMB_Bridge {
     }
 
     private static function snapshot($order, $revision) {
+        if (self::validation_mode()) {
+            $address = $order->get_address('billing');
+            if ($order->get_customer_id() || !str_ends_with(strtolower(trim($address['email'] ?? '')), '.invalid') ||
+                $order->get_date_paid() || $order->get_transaction_id()) {
+                throw new RuntimeException('Validation accepts only unpaid synthetic guest orders with an .invalid email address');
+            }
+        }
         $lines = [];
         $special = false;
         $metadata = [];
@@ -190,9 +219,11 @@ final class IMB_Bridge {
             $current = (int) $wpdb->get_var($wpdb->prepare("SELECT generation FROM $table WHERE order_id=%d", $order_id));
             if ($current !== (int) $row->generation) { throw new RuntimeException('Order changed during synchronization; retry the new revision'); }
             $stamp = (string) time();
-            $response = wp_remote_post(self::base_url() . self::PATH, ['timeout' => 20, 'redirection' => 0, 'sslverify' => true,
+            $scope = self::connection_scope();
+            $path = '/immortelle_bridge/v1/' . $scope['key'] . '/order';
+            $response = wp_remote_post($scope['odoo_url'] . $path, ['timeout' => 20, 'redirection' => 0, 'sslverify' => true,
                 'headers' => ['Content-Type' => 'application/json', 'X-IMB-Time' => $stamp,
-                              'X-IMB-Signature' => self::signature('POST', self::PATH, $stamp, $body)], 'body' => $body]);
+                              'X-IMB-Signature' => self::signature('POST', $path, $stamp, $body)], 'body' => $body]);
             if (is_wp_error($response)) { throw new RuntimeException('Odoo request failed: ' . $response->get_error_code()); }
             $result = json_decode(wp_remote_retrieve_body($response), true);
             if (wp_remote_retrieve_response_code($response) !== 200 || !is_array($result) || (int) ($result['order_id'] ?? 0) !== (int) $order_id ||
@@ -366,7 +397,8 @@ final class IMB_Bridge {
         global $wpdb;
         $settings = self::settings();
         echo '<div class="wrap"><h1>Odoo Connection</h1><p>Odoo controls product identity and stock. Website names and marketing content stay in WooCommerce.</p>';
-        echo '<p><strong>Draft 0.2 — staging acceptance required.</strong> Parent-priced bundles require explicit composition and packaging approval. Gift cards, special tenders and refunds need further handling. This draft is not ready for full-store activation.</p>';
+        echo '<p><strong>Draft 0.3 — production acceptance remains required.</strong> Parent-priced bundles require explicit composition and packaging approval. Gift cards, special tenders and refunds need further handling. This draft is not ready for full-store activation.</p>';
+        echo '<p>Operating mode: ' . (self::validation_mode() ? 'Unpaid synthetic staging validation' : 'Production (acceptance required)') . '.</p>';
         echo '<p>Secret configured: ' . (strlen(self::secret()) >= 32 ? 'Yes' : 'No') . '. Last stock update: ' . esc_html(get_option('imb_stock_at') ? gmdate('Y-m-d H:i:s \U\T\C', get_option('imb_stock_at')) : 'Never') . '.</p>';
         echo '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '"><input type="hidden" name="action" value="imb_save">';
         wp_nonce_field('imb_save');
@@ -388,8 +420,19 @@ final class IMB_Bridge {
         $old = self::settings();
         $cutover = sanitize_text_field(wp_unslash($_POST['cutover_at'] ?? ''));
         $enabled = !empty($_POST['enabled']);
-        if ($enabled && (strlen(self::secret()) < 32 || empty($_POST['acceptance']) || !preg_match('/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/', $cutover) || !strtotime($cutover . ' UTC'))) { wp_die('Secret, valid UTC cutover and staging acceptance are required.'); }
+        if ($enabled) {
+            try { $scope = self::connection_scope(); }
+            catch (Throwable $error) { wp_die(esc_html($error->getMessage())); }
+            $previous = get_option('imb_connection_scope', []);
+            if (($previous && $previous !== $scope) || (get_option('imb_commissioned', false) && !$previous)) { wp_die('The original connection identity is permanent. A clone or legacy connection needs separate reviewed commissioning.'); }
+            if (strlen(self::secret()) < 32 || (!self::validation_mode() && empty($_POST['acceptance'])) ||
+                (self::validation_mode() && !empty($_POST['acceptance'])) ||
+                !preg_match('/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/', $cutover) || !strtotime($cutover . ' UTC')) {
+                wp_die('A secret and valid UTC cutover are required. Production needs acceptance; validation must leave acceptance unchecked.');
+            }
+        }
         if (self::authoritative() && $cutover !== ($old['cutover_at'] ?? '')) { wp_die('The activation boundary is permanent after first activation. Historical orders need a separate review.'); }
+        if ($enabled) { update_option('imb_connection_scope', $scope, false); }
         update_option('imb_settings', ['enabled' => (int) $enabled, 'cutover_at' => $cutover, 'acceptance' => !empty($_POST['acceptance'])], false);
         if ($enabled) { update_option('imb_commissioned', true, false); }
         wp_safe_redirect(admin_url('admin.php?page=immortelle-odoo')); exit;

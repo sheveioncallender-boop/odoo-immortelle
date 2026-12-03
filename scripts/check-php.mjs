@@ -23,7 +23,7 @@ function visit(folder){
 }
 visit(plugin);
 const reports={};
-for(const name of ['test_protocol.php','test_stock_api.php','test_payment_gate.php','test_order_queue.php']){
+for(const name of ['test_protocol.php','test_stock_api.php','test_payment_gate.php','test_order_queue.php','test_validation_scope.php']){
  const tests=fs.readFileSync(path.join(root,'tests',name),'utf8');
  engine.parseCode(tests,name);
  const result=await php.runStream({code:tests});

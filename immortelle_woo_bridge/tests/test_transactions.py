@@ -641,3 +641,138 @@ class TestBridgeTransactions(AccountTestInvoicingCommon):
         self.assertEqual(invoice.amount_total, 680)
         self.assertEqual(invoice.amount_residual, 0)
         self.assertEqual(invoice.currency_id, ttd)
+
+    def validation_store(self):
+        os.environ['IMMORTELLE_WOO_VALIDATION_SECRET'] = 'synthetic-validation-only-' + 'v' * 48
+        store = self.env['immortelle.woo.store'].create({
+            'name': 'Synthetic staging validation', 'key': 'validation_native',
+            'website_url': 'https://store.example.invalid',
+            'secret_env': 'IMMORTELLE_WOO_VALIDATION_SECRET',
+            'validation_mode': True, 'acceptance_complete': False,
+            'company_id': self.company.id, 'user_id': self.service_user.id,
+            'warehouse_id': self.warehouse.id, 'pricelist_ids': [Command.set(self.pricelist.ids)],
+            'tax_policy': 'explicit', 'cutover_at': fields.Datetime.now() - timedelta(hours=1),
+        })
+        self.mapping.copy({'store_id': store.id})
+        os.environ['IMMORTELLE_WOO_VALIDATION_SCOPE'] = json.dumps({
+            'key': store.key, 'company_id': store.company_id.id,
+            'website_url': store.website_url, 'secret_env': store.secret_env})
+        return store
+
+    def test_validation_reserves_only_synthetic_company_without_acceptance(self):
+        store = self.validation_store()
+        global_contact = self.env['res.partner'].create({
+            'name': 'Synthetic globally shared contact', 'email': 'synthetic@example.invalid',
+            'company_id': False})
+        store.action_enable()
+        service = store.with_user(self.service_user).with_company(self.company).with_context(
+            allowed_company_ids=[self.company.id], **QUIET)
+        receipt = service._accept(self.payload(customer_id=0))
+        self.assertTrue(receipt['reserved'], receipt.get('message'))
+        record = self.env['immortelle.woo.order'].search([('store_id', '=', store.id)])
+        self.assertEqual(record.sale_id.company_id, self.company)
+        self.assertEqual(record.sale_id.partner_id.company_id, self.company)
+        self.assertNotEqual(record.sale_id.partner_id, global_contact)
+        self.assertFalse(store.acceptance_complete)
+        self.assertFalse(record.payment_id)
+        self.assertFalse(record.sale_id.invoice_ids)
+        self.assertEqual(self.free(), 9)
+
+    def test_validation_requires_exact_server_pinned_scope(self):
+        store = self.validation_store()
+        os.environ.pop('IMMORTELLE_WOO_VALIDATION_SCOPE')
+        with self.assertRaises(UserError):
+            store.action_enable()
+        self.assertFalse(store.enabled)
+        os.environ['IMMORTELLE_WOO_VALIDATION_SCOPE'] = json.dumps({
+            'key': store.key, 'company_id': self.company.id,
+            'website_url': 'https://wrong.example.invalid', 'secret_env': store.secret_env})
+        with self.assertRaises(UserError):
+            store.action_enable()
+        self.assertFalse(store.commissioned)
+
+    def test_validation_rejects_customer_and_payment_data_before_import(self):
+        store = self.validation_store()
+        store.action_enable()
+        variants = [self.payload(), self.capture(self.payload(customer_id=0)),
+                    self.payload(customer_id=0, billing={'country': 'TT', 'email': 'real@example.com'})]
+        for payload in variants:
+            with self.subTest(payload=payload['payment']['captured']), self.assertRaises(ReviewRequired):
+                store._accept(payload)
+        self.assertFalse(self.env['immortelle.woo.order'].search([('store_id', '=', store.id)]))
+        self.assertEqual(self.free(), 10)
+
+    def test_validation_rejects_shared_products_and_components(self):
+        store = self.validation_store()
+        self.item.company_id = False
+        with self.assertRaises(UserError):
+            store.action_enable()
+        self.item.company_id = self.company
+        self.item2.company_id = False
+        self.env['mrp.bom'].create({
+            'product_tmpl_id': self.item.product_tmpl_id.id, 'product_id': self.item.id,
+            'type': 'phantom', 'product_qty': 1, 'company_id': self.company.id,
+            'bom_line_ids': [Command.create({'product_id': self.item2.id, 'product_qty': 1})]})
+        with self.assertRaises(UserError):
+            store.action_enable()
+        self.assertFalse(store.enabled)
+
+    def test_validation_blocks_accounting_and_false_acceptance(self):
+        store = self.validation_store()
+        store.action_enable()
+        for field in ('auto_payments', 'auto_invoices', 'acceptance_complete'):
+            with self.subTest(field=field), self.assertRaises(UserError), self.env.cr.savepoint():
+                store.write({field: True})
+            self.assertFalse(store[field])
+
+    def test_validation_cannot_be_promoted_to_production(self):
+        store = self.validation_store()
+        store.action_enable()
+        store.action_pause()
+        with self.assertRaises(UserError):
+            store.write({'validation_mode': False})
+        with self.assertRaises(UserError):
+            store.write({'key': 'production'})
+        self.assertTrue(store.validation_mode)
+
+    def test_validation_rechecks_company_access_before_orders_and_stock(self):
+        store = self.validation_store()
+        store.action_enable()
+        main_company = self.env.ref('base.main_company')
+        self.assertNotEqual(main_company, self.company)
+        self.service_user.company_ids = [Command.link(main_company.id)]
+        with self.assertRaises(UserError):
+            store._accept(self.payload(customer_id=0))
+        with self.assertRaises(UserError):
+            store._stock_payload()
+        self.assertEqual(self.free(), 10)
+
+    def test_validation_cannot_share_production_secret(self):
+        store = self.validation_store()
+        os.environ['IMMORTELLE_WOO_VALIDATION_SECRET'] = os.environ['IMMORTELLE_WOO_SHARED_SECRET']
+        with self.assertRaises(UserError):
+            store.action_enable()
+        self.assertFalse(store.enabled)
+
+    def test_validation_key_cannot_enable_production_without_acceptance(self):
+        store = self.validation_store()
+        store.write({'validation_mode': False, 'acceptance_complete': True})
+        with self.assertRaises(UserError):
+            store.action_enable()
+        self.assertFalse(store.enabled)
+
+    def test_validation_never_uses_main_company(self):
+        main_company = self.env.ref('base.main_company')
+        warehouse = self.env['stock.warehouse'].sudo().search([('company_id', '=', main_company.id)], limit=1)
+        self.service_user.company_ids = [Command.link(main_company.id)]
+        store = self.env['immortelle.woo.store'].create({
+            'name': 'Forbidden main-company validation', 'key': 'validation_main',
+            'website_url': 'https://store.example.invalid', 'validation_mode': True,
+            'company_id': main_company.id, 'warehouse_id': warehouse.id, 'user_id': self.service_user.id,
+            'secret_env': 'IMMORTELLE_WOO_VALIDATION_SECRET'})
+        os.environ['IMMORTELLE_WOO_VALIDATION_SCOPE'] = json.dumps({
+            'key': store.key, 'company_id': main_company.id,
+            'website_url': store.website_url, 'secret_env': store.secret_env})
+        with self.assertRaisesRegex(UserError, 'main business company'):
+            store.action_enable()
+        self.assertFalse(store.enabled)

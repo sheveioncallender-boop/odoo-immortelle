@@ -62,6 +62,9 @@ class WPDB {
     }
 }
 function get_option($key, $fallback = false) { global $options; return $options[$key] ?? $fallback; }
+function home_url($path = '/') { global $site_url; return ($site_url ?? 'https://immortellett.com') . '/'; }
+function wp_get_environment_type() { global $environment; return $environment ?? 'production'; }
+function synthetic_scope() { return ['site_url' => 'https://immortellett.com', 'odoo_url' => 'https://shop.immortellett.com', 'key' => 'immortelle', 'validation' => false]; }
 function wc_get_order($id) { global $order; return $order; }
 function wc_format_decimal($value, $digits) { return number_format((float) $value, $digits, '.', ''); }
 function wp_strip_all_tags($value) { return strip_tags($value); }
@@ -81,7 +84,7 @@ function wp_remote_post($url, $args) {
 function reset_case() {
     global $order, $wpdb, $options, $reply, $calls, $released_stock, $change_during_request;
     $order = new Order(); $wpdb = new WPDB(); $calls = []; $released_stock = 0; $change_during_request = false;
-    $options = ['imb_settings' => ['enabled' => 1, 'cutover_at' => '2026-12-01 00:00:00']];
+    $options = ['imb_settings' => ['enabled' => 1, 'cutover_at' => '2026-12-01 00:00:00'], 'imb_connection_scope' => synthetic_scope()];
     $reply = ['status' => 200, 'body' => ['result' => 'applied', 'order_id' => 501, 'revision' => 7,
               'state' => 'ready', 'reserved' => true, 'sale_reference' => 'SYNTHETIC-SO', 'message' => '']];
 }
@@ -116,4 +119,15 @@ reset_case(); $reply['body']['state'] = 'review'; $reply['body']['reserved'] = f
 check(!$result['reserved'] && $wpdb->state === 'review' && $wpdb->sent === 7 && !$released_stock, 'Received for review is distinct from reserved and cannot pass payment gate');
 reset_case(); $options['imb_settings']['enabled'] = 0; $result = IMB_Bridge::send(501);
 check(!$result['reserved'] && !$calls && !$wpdb->released, 'Disabled draft never makes an HTTP request');
+reset_case(); $site_url = 'https://staging4.immortellett.com'; $result = IMB_Bridge::send(501);
+check(!$result['reserved'] && !$calls, 'A cloned production connection cannot send from a different website');
+check(IMB_Bridge::native_stock(true, null) === false, 'A misconfigured commissioned connection never falls back to independent Woo stock');
+$site_url = 'https://immortellett.com';
+reset_case(); $options['imb_connection_scope']['key'] = 'validation_test'; $result = IMB_Bridge::send(501);
+check(!$result['reserved'] && !$calls, 'Changed store identity cannot reuse an existing import stream');
+reset_case(); unset($options['imb_connection_scope']); $result = IMB_Bridge::send(501);
+check(!$result['reserved'] && !$calls, 'Unpinned legacy configuration cannot send automatically');
+reset_case(); $environment = 'staging'; $result = IMB_Bridge::send(501);
+check(!$result['reserved'] && !$calls, 'Production connection cannot run in a staging environment');
+$environment = 'production';
 echo json_encode(['passed' => $count, 'php_version' => PHP_VERSION]);

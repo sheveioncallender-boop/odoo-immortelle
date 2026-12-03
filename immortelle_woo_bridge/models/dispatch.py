@@ -3,6 +3,7 @@ import time
 from datetime import timedelta
 import requests
 from odoo import api, fields, models
+from odoo.exceptions import UserError
 from ..core import ReviewRequired, signature
 from .bridge import QUIET
 
@@ -50,6 +51,7 @@ class Dispatch(models.Model):
                 path = '/wp-json/immortelle-bridge/v1/stock'
                 body = job.body.encode()
                 try:
+                    store._check_validation_scope()
                     response = requests.post(store.website_url.rstrip('/') + path, data=body,
                         headers={'Content-Type':'application/json','X-IMB-Time':stamp,
                                  'X-IMB-Signature':signature(store._secret(),'POST',path,stamp,body)},
@@ -63,7 +65,7 @@ class Dispatch(models.Model):
                     store._lock()
                     if job.sequence >= store.last_ack_sequence:
                         store.sudo().write({'last_ack_sequence':job.sequence,'last_stock_at':fields.Datetime.now(),'stock_error':False})
-                except (requests.RequestException, ValueError, ReviewRequired) as exc:
+                except (requests.RequestException, ValueError, ReviewRequired, UserError) as exc:
                     # Do not persist exception strings containing infrastructure URLs or response bodies.
                     code = type(exc).__name__
                     job.write({'attempts':job.attempts+1,'last_error':code,

@@ -33,13 +33,17 @@ class Request {
     public function get_header($name){return $name==='x-imb-time'?$this->time:$this->signature;}
 }
 function get_option($key,$default=false){global $options;return $options[$key]??$default;}
+function home_url($path = '/') { global $site_url; return ($site_url ?? 'https://immortellett.com') . '/'; }
+function wp_get_environment_type() { global $environment; return $environment ?? 'production'; }
+function synthetic_scope() { return ['site_url' => 'https://immortellett.com', 'odoo_url' => 'https://shop.immortellett.com', 'key' => 'immortelle', 'validation' => false]; }
+function wp_parse_url($value) { return parse_url($value); }
 function update_option($key,$value,$autoload=false){global $options;$options[$key]=$value;}
 function wc_get_product($id){global $products;return $products[$id]??false;}
 function wc_delete_product_transients($id){}
 function reset_data(){
     global $wpdb,$options,$products,$fail_product;
     $fail_product=0;
-    $wpdb=new WPDB();$options=['imb_settings'=>['enabled'=>1]];
+    $wpdb=new WPDB();$options=['imb_settings'=>['enabled'=>1],'imb_connection_scope'=>synthetic_scope()];
     $products=[8184=>new Product(8184,'variation',2559),16583=>new Product(16583,'bundle')];
 }
 function payload(){return ['schema'=>2,'sequence'=>1,'generated_at'=>gmdate('Y-m-d\TH:i:s\Z'),
