@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Immortelle Odoo Bridge
  * Description: Odoo-owned variant mapping and inventory with auditable website order reservations.
- * Version: 0.3.0
+ * Version: 0.3.1
  * Requires PHP: 8.1
  * Requires Plugins: woocommerce
  * License: GPL-2.0-or-later

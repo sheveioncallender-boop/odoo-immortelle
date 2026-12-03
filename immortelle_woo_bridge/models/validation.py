@@ -21,6 +21,7 @@ class ValidationStore(models.Model):
 
     def _check_validation_scope(self, payload=None):
         self.ensure_one()
+        module_configuration = self._check_module_configuration()
         if not self.validation_mode:
             if self.key.startswith('validation_'):
                 raise UserError('Validation connection keys cannot be used for production.')
@@ -32,7 +33,7 @@ class ValidationStore(models.Model):
         expected = {'key': self.key, 'company_id': self.company_id.id,
                     'website_url': self.website_url.rstrip('/'),
                     'secret_env': self.sudo().secret_env}
-        if not isinstance(scope, dict) or scope != expected or not self.key.startswith('validation_'):
+        if (not module_configuration and (not isinstance(scope, dict) or scope != expected)) or not self.key.startswith('validation_'):
             raise UserError('The exact validation company, website, connection key and secret name must be authorized in server configuration.')
         if self.company_id == self.env.ref('base.main_company'):
             raise UserError('Validation cannot use the main business company.')
@@ -40,7 +41,7 @@ class ValidationStore(models.Model):
             raise UserError('The validation service user must have access only to the isolated test company.')
         if self.auto_payments or self.auto_invoices or self.acceptance_complete:
             raise UserError('Validation must keep automatic accounting and production acceptance off.')
-        if self.sudo().secret_env == 'IMMORTELLE_WOO_SHARED_SECRET':
+        if not module_configuration and self.sudo().secret_env == 'IMMORTELLE_WOO_SHARED_SECRET':
             raise UserError('Validation requires a separate secret configuration.')
         other = self.sudo().search([('id', '!=', self.id)])
         secret = self._secret()

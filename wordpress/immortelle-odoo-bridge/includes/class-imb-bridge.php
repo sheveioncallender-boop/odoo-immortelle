@@ -34,6 +34,7 @@ final class IMB_Bridge {
     public static function boot() {
         add_action('admin_menu', [__CLASS__, 'menu']);
         add_action('admin_post_imb_save', [__CLASS__, 'save']);
+        add_action('admin_post_imb_setup', [__CLASS__, 'setup']);
         add_action('admin_post_imb_retry', [__CLASS__, 'retry']);
         add_action('rest_api_init', [__CLASS__, 'routes']);
         add_action('action_scheduler_init', [__CLASS__, 'schedule_repair']);
@@ -61,11 +62,18 @@ final class IMB_Bridge {
         catch (Throwable $error) { return false; }
     }
     private static function authoritative() { return !empty(self::settings()['enabled']) || (bool) get_option('imb_commissioned', false); }
-    private static function validation_mode() { return defined('IMMORTELLE_ODOO_VALIDATION') && IMMORTELLE_ODOO_VALIDATION === true; }
+    private static function credentials() {
+        $value = get_option('imb_private_connection', []);
+        return is_array($value) ? $value : [];
+    }
+    private static function validation_mode() {
+        return defined('IMMORTELLE_ODOO_VALIDATION') ? IMMORTELLE_ODOO_VALIDATION === true : !empty(self::credentials()['validation']);
+    }
     private static function connection_scope() {
         $validation = self::validation_mode();
-        $key = defined('IMMORTELLE_ODOO_STORE_KEY') ? IMMORTELLE_ODOO_STORE_KEY : 'immortelle';
-        $site = defined('IMMORTELLE_WOO_SITE_URL') ? rtrim(IMMORTELLE_WOO_SITE_URL, '/') : 'https://immortellett.com';
+        $configuration = self::credentials();
+        $key = defined('IMMORTELLE_ODOO_STORE_KEY') ? IMMORTELLE_ODOO_STORE_KEY : ($configuration['key'] ?? 'immortelle');
+        $site = defined('IMMORTELLE_WOO_SITE_URL') ? rtrim(IMMORTELLE_WOO_SITE_URL, '/') : ($configuration['site_url'] ?? 'https://immortellett.com');
         if (!is_string($key) || !preg_match('/^[a-z0-9_-]{1,40}$/D', $key) ||
             str_starts_with($key, 'validation_') !== $validation) {
             throw new RuntimeException('Connection key does not match the configured operating mode');
@@ -89,7 +97,9 @@ final class IMB_Bridge {
         }
         return $url;
     }
-    private static function secret() { return defined('IMMORTELLE_ODOO_SHARED_SECRET') ? (string) IMMORTELLE_ODOO_SHARED_SECRET : ''; }
+    private static function secret() {
+        return defined('IMMORTELLE_ODOO_SHARED_SECRET') ? (string) IMMORTELLE_ODOO_SHARED_SECRET : (string) (self::credentials()['secret'] ?? '');
+    }
     private static function decimal($value) { return wc_format_decimal($value, 6); }
     private static function iso($date) { return $date ? gmdate('Y-m-d\TH:i:s\Z', $date->getTimestamp()) : null; }
     private static function signature($method, $path, $stamp, $body) {
@@ -397,9 +407,19 @@ final class IMB_Bridge {
         global $wpdb;
         $settings = self::settings();
         echo '<div class="wrap"><h1>Odoo Connection</h1><p>Odoo controls product identity and stock. Website names and marketing content stay in WooCommerce.</p>';
-        echo '<p><strong>Draft 0.3 — production acceptance remains required.</strong> Parent-priced bundles require explicit composition and packaging approval. Gift cards, special tenders and refunds need further handling. This draft is not ready for full-store activation.</p>';
+        echo '<p><strong>Draft 0.3.1 — production acceptance remains required.</strong> Parent-priced bundles require explicit composition and packaging approval. Gift cards, special tenders and refunds need further handling. This draft is not ready for full-store activation.</p>';
         echo '<p>Operating mode: ' . (self::validation_mode() ? 'Unpaid synthetic staging validation' : 'Production (acceptance required)') . '.</p>';
         echo '<p>Secret configured: ' . (strlen(self::secret()) >= 32 ? 'Yes' : 'No') . '. Last stock update: ' . esc_html(get_option('imb_stock_at') ? gmdate('Y-m-d H:i:s \U\T\C', get_option('imb_stock_at')) : 'Never') . '.</p>';
+        if (current_user_can('manage_options')) {
+            $default_key = rtrim(home_url('/'), '/') === 'https://staging4.immortellett.com' ? 'validation_staging4' : 'immortelle';
+            echo '<h2>Secure connection setup</h2><p>Enter the same unique random secret used in Odoo. The saved secret is never displayed. Setup leaves synchronization paused.</p>';
+            echo '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '"><input type="hidden" name="action" value="imb_setup">';
+            wp_nonce_field('imb_setup');
+            echo '<p>Connection key: <input name="connection_key" value="' . esc_attr(self::credentials()['key'] ?? $default_key) . '" required></p>';
+            echo '<p>New shared secret: <input type="password" name="shared_secret" value="" autocomplete="new-password" minlength="32" maxlength="512" required></p>';
+            submit_button('Save secure configuration');
+            echo '</form>';
+        }
         echo '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '"><input type="hidden" name="action" value="imb_save">';
         wp_nonce_field('imb_save');
         echo '<p>Activation boundary (UTC): <input name="cutover_at" value="' . esc_attr($settings['cutover_at'] ?? '') . '" placeholder="YYYY-MM-DD HH:MM:SS"></p>';
@@ -413,6 +433,42 @@ final class IMB_Bridge {
         }
         echo '</tbody></table><form method="post" action="' . esc_url(admin_url('admin-post.php')) . '"><input type="hidden" name="action" value="imb_retry">';
         wp_nonce_field('imb_retry'); submit_button('Retry reviewed / failed orders'); echo '</form></div>';
+    }
+    private static function configure_credentials($secret, $key) {
+        if (!current_user_can('manage_options')) { throw new RuntimeException('Administrator access required'); }
+        if (!empty(self::settings()['enabled'])) { throw new RuntimeException('Pause synchronization before configuring or rotating the secret'); }
+        foreach (['IMMORTELLE_ODOO_SHARED_SECRET', 'IMMORTELLE_ODOO_VALIDATION', 'IMMORTELLE_ODOO_STORE_KEY', 'IMMORTELLE_WOO_SITE_URL'] as $constant) {
+            if (defined($constant)) { throw new RuntimeException('This connection is managed by host constants; do not mix host and administrator setup'); }
+        }
+        if (!is_string($secret) || strlen($secret) < 32 || strlen($secret) > 512 || preg_match('/\s/u', $secret)) {
+            throw new RuntimeException('Use a random shared secret of 32–512 characters without spaces');
+        }
+        $site = rtrim(home_url('/'), '/');
+        $validation = $site === 'https://staging4.immortellett.com';
+        if (!in_array($site, ['https://immortellett.com', 'https://staging4.immortellett.com'], true) ||
+            ($validation ? wp_get_environment_type() !== 'staging' : wp_get_environment_type() !== 'production') ||
+            self::base_url() !== self::URL) {
+            throw new RuntimeException('Administrator setup requires the approved website, Odoo destination and matching environment');
+        }
+        if (!is_string($key) || !preg_match('/^[a-z0-9_-]{1,40}$/D', $key) || str_starts_with($key, 'validation_') !== $validation) {
+            throw new RuntimeException('Connection key does not match this website mode');
+        }
+        $scope = ['site_url' => $site, 'odoo_url' => self::base_url(), 'key' => $key, 'validation' => $validation];
+        $previous = get_option('imb_connection_scope', []);
+        if (($previous && $previous !== $scope) || (get_option('imb_commissioned', false) && !$previous)) {
+            throw new RuntimeException('The commissioned connection identity cannot be replaced by setup');
+        }
+        // Not registered for REST exposure, not autoloaded, never echoed. Like
+        // other WordPress integration credentials, backups require protection.
+        update_option('imb_private_connection', ['site_url' => $site, 'key' => $key, 'validation' => $validation, 'secret' => $secret], false);
+    }
+    public static function setup() {
+        if (!current_user_can('manage_options')) { wp_die('Administrator access required'); }
+        check_admin_referer('imb_setup');
+        try {
+            self::configure_credentials(wp_unslash($_POST['shared_secret'] ?? ''), wp_unslash($_POST['connection_key'] ?? ''));
+        } catch (Throwable $error) { wp_die(esc_html($error->getMessage())); }
+        wp_safe_redirect(admin_url('admin.php?page=immortelle-odoo')); exit;
     }
     public static function save() {
         if (!current_user_can('manage_options')) { wp_die('Administrator access required'); }

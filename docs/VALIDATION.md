@@ -8,7 +8,19 @@ Prepare a separate test company with its own products, pricelists, warehouse and
 
 Set the connection's `validation_mode` and use a distinct key beginning `validation_`. Leave acceptance, automatic payments and automatic invoices off. Set an activation boundary immediately before the test so copied historical Woo orders remain excluded. The company's identity, connection key, mode and boundary become permanent after activation.
 
-An authorized host administrator must pin the exact scope in `IMMORTELLE_WOO_VALIDATION_SCOPE`, as JSON with these four keys:
+### Administrator setup (0.3.1)
+
+SSH is not required. Save a paused connection with the isolated company, dedicated user, test warehouse, staging URL, `validation_` key and validation mode selected. An Odoo administrator can then use **Secure setup** to enter a unique random shared secret of 32–512 characters. This saves the exact company, user, warehouse, website, mode, database name/UUID and Odoo HTTPS base URL. It does not enable synchronization or certify production acceptance.
+
+The service account cannot read the private credential model or open/use the setup wizard. The secret is never returned in an action or shown on the connection form; the temporary entry is deleted after saving. Credentials are stored in a restricted database table, not encrypted with an independent external key. Database administrators and backup custodians are trusted and must protect database copies. No secret belongs in Git, logs or audit reports.
+
+Pause before rotating the secret. Changing pinned scope invalidates authentication and dispatch until an administrator explicitly reviews setup. Database UUID/name/base-URL changes and unexpected inbound hosts are rejected. A byte-for-byte server clone that preserves all identifiers cannot be distinguished by database-only configuration: neutralize its scheduled work and credentials before starting it. This is an operational clone requirement, not a claim of host-level network isolation.
+
+The module defaults to allowing the two project website hosts (`immortellett.com` and `staging4.immortellett.com`). An explicit host allowlist in the environment still takes precedence. Arbitrary destinations remain rejected.
+
+### Optional host-managed setup
+
+Existing host-based configuration remains supported if no module credential is configured. An authorized host administrator can pin the exact scope in `IMMORTELLE_WOO_VALIDATION_SCOPE`, as JSON with these four keys:
 
 ```json
 {"key":"validation_example","company_id":123,"website_url":"https://staging.example.invalid","secret_env":"IMMORTELLE_WOO_VALIDATION_SECRET"}
@@ -20,7 +32,9 @@ Activation and every import/stock export recheck this scope. The service user mu
 
 ## WordPress scope
 
-The matching plugin uses these deployment constants, set through the authorized staging host configuration:
+With 0.3.1, a WordPress administrator can use **WooCommerce → Odoo Connection → Secure connection setup**. Enter the same connection key and shared secret as Odoo. The plugin derives staging/production mode from the exact approved website and checks the WordPress environment. The current staging quarantine already declares the staging environment. Setup leaves synchronization off; it does not change the immutable cutover or existing commissioning identity. The stored secret is not autoloaded, exposed through a REST settings registration or echoed back into HTML. WordPress database/backup administrators remain trusted.
+
+Host-managed installations can instead keep these deployment constants; the UI refuses to mix the two configuration methods:
 
 ```php
 define('WP_ENVIRONMENT_TYPE', 'staging');
@@ -29,7 +43,7 @@ define('IMMORTELLE_ODOO_STORE_KEY', 'validation_example');
 define('IMMORTELLE_WOO_SITE_URL', 'https://staging.example.invalid');
 ```
 
-Existing Odoo target constants remain exact-host HTTPS allowlists. The shared secret is configured separately and is never entered into the plugin settings page. The connection stores the website origin, Odoo origin, key and mode when commissioned. It stops sending if those change or if the site is cloned to a different origin/environment. A failed scope check keeps checkout paused and never restores independent Woo stock writes.
+Existing Odoo target constants remain exact-host HTTPS allowlists. In host mode the shared secret is configured separately. The connection stores the website origin, Odoo origin, key and mode when commissioned. It stops sending if those change or if the site is cloned to a different origin/environment. A failed scope check keeps checkout paused and never restores independent Woo stock writes.
 
 Leave the acceptance checkbox clear for validation. Production commissioning still requires it. Use synthetic guest customers only, unpaid COD/bank-transfer test orders, and explicit test product mappings. No real gateway should be available in this validation stage.
 

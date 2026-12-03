@@ -78,7 +78,7 @@ class BridgeStore(models.Model):
             if not re.fullmatch(r'[a-z0-9_-]{1,40}', store.key or ''):
                 raise ValidationError('Invalid connection key')
             parsed = urlparse(store.website_url)
-            allowed_hosts = os.environ.get('IMMORTELLE_WOO_ALLOWED_HOSTS', 'immortellett.com').split(',')
+            allowed_hosts = os.environ.get('IMMORTELLE_WOO_ALLOWED_HOSTS', 'immortellett.com,staging4.immortellett.com').split(',')
             if parsed.scheme != 'https' or parsed.hostname not in allowed_hosts or parsed.port not in (None, 443) or parsed.username or parsed.path not in ('', '/') or parsed.query or parsed.fragment:
                 raise ValidationError('Website must be an HTTPS host explicitly allowed in the server environment')
             if store.hold_minutes < 1 or store.buffer_units < 0:

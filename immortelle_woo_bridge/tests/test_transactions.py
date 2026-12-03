@@ -794,3 +794,142 @@ class TestBridgeTransactions(AccountTestInvoicingCommon):
         self.assertEqual(job.state, 'pending')
         self.assertEqual(job.attempts, 1)
         self.assertEqual(job.last_error, 'UserError')
+
+    def module_validation(self):
+        store = self.validation_store().sudo()
+        os.environ.pop('IMMORTELLE_WOO_VALIDATION_SCOPE', None)
+        os.environ.pop('IMMORTELLE_WOO_VALIDATION_SECRET', None)
+        self.env['ir.config_parameter'].sudo().set_param('web.base.url', 'https://odoo.example.invalid')
+        return store
+
+    def test_module_setup_reserves_without_host_secret_or_scope(self):
+        store = self.module_validation()
+        secret = 'synthetic-module-only-' + 's' * 48
+        store._configure_in_module(secret)
+        self.assertFalse(store.enabled)
+        self.assertFalse(store.acceptance_complete)
+        self.assertEqual(store._secret(), secret)
+        store.action_enable()
+        receipt = store.with_user(self.service_user).with_company(self.company).with_context(
+            allowed_company_ids=[self.company.id], **QUIET)._accept(self.payload(customer_id=0))
+        self.assertTrue(receipt['reserved'], receipt.get('message'))
+        self.assertEqual(self.free(), 9)
+        record = self.env['immortelle.woo.order'].search([('store_id', '=', store.id)])
+        self.assertFalse(record.payment_id)
+        self.assertFalse(record.sale_id.invoice_ids)
+
+    def test_module_setup_service_cannot_read_or_configure_credentials(self):
+        store = self.module_validation()
+        store._configure_in_module('synthetic-private-' + 's' * 48)
+        service = store.with_user(self.service_user)
+        with self.assertRaises(AccessError):
+            service.action_connection_setup()
+        with self.assertRaises(AccessError):
+            service._configure_in_module('unauthorized-' + 'x' * 48)
+        with self.assertRaises(AccessError):
+            self.env['immortelle.woo.credential'].with_user(self.service_user).search([])
+        with self.assertRaises(AccessError):
+            self.env['immortelle.woo.setup'].with_user(self.service_user).create({
+                'store_id': store.id, 'shared_secret': 'unauthorized-' + 'x' * 48})
+
+    def test_module_setup_wizard_returns_no_secret_and_clears_input(self):
+        store = self.module_validation()
+        secret = 'synthetic-wizard-only-' + 'w' * 48
+        action = store.action_connection_setup()
+        self.assertNotIn('shared_secret', str(action))
+        wizard = self.env['immortelle.woo.setup'].sudo().create({'store_id': store.id, 'shared_secret': secret})
+        self.assertEqual(wizard.action_apply()['type'], 'ir.actions.act_window_close')
+        self.assertFalse(wizard.exists())
+        self.assertEqual(store._secret(), secret)
+        self.assertFalse(store.enabled)
+
+    def test_module_setup_requires_pause_for_rotation(self):
+        store = self.module_validation()
+        secret = 'synthetic-rotation-' + 'r' * 48
+        store._configure_in_module(secret)
+        store.action_enable()
+        with self.assertRaises(UserError):
+            store._configure_in_module('replacement-' + 'n' * 48)
+        self.assertEqual(store._secret(), secret)
+        store.action_pause()
+        store._configure_in_module('replacement-' + 'n' * 48)
+        self.assertNotEqual(store._secret(), secret)
+        self.assertFalse(store.enabled)
+
+    def test_module_setup_rejects_short_and_reused_secrets(self):
+        store = self.module_validation()
+        for secret in ('short', ' ' * 40, 'x' * 513, os.environ['IMMORTELLE_WOO_SHARED_SECRET']):
+            with self.subTest(length=len(secret)), self.assertRaises(UserError):
+                store._configure_in_module(secret)
+        self.assertFalse(store._module_credential())
+
+    def test_module_setup_rejects_insecure_odoo_origin(self):
+        store = self.module_validation()
+        params = self.env['ir.config_parameter'].sudo()
+        for origin in ('http://odoo.example.invalid', 'https://user:password@odoo.example.invalid', 'https://odoo.example.invalid/path'):
+            params.set_param('web.base.url', origin)
+            with self.subTest(origin=origin), self.assertRaises(UserError):
+                store._configure_in_module('synthetic-origin-' + 's' * 48)
+        self.assertFalse(store._module_credential())
+
+    def test_module_setup_uses_project_staging_allowlist_without_env(self):
+        store = self.module_validation()
+        os.environ.pop('IMMORTELLE_WOO_ALLOWED_HOSTS', None)
+        store.website_url = 'https://staging4.immortellett.com'
+        store._configure_in_module('synthetic-allowlist-' + 's' * 48)
+        store.action_enable()
+        self.assertTrue(store.enabled)
+        store.action_pause()
+        with self.assertRaises(ValidationError), self.env.cr.savepoint():
+            store.website_url = 'https://arbitrary.example.invalid'
+
+    def test_module_setup_pins_database_uuid(self):
+        store = self.module_validation()
+        store._configure_in_module('synthetic-clone-' + 's' * 48)
+        self.env['ir.config_parameter'].sudo().set_param('database.uuid', 'a-different-database')
+        self.assertFalse(store._secret())
+        with self.assertRaises(UserError):
+            store.action_enable()
+
+    def test_module_setup_pins_database_origin_and_inbound_host(self):
+        store = self.module_validation()
+        store._configure_in_module('synthetic-host-' + 's' * 48)
+        self.assertTrue(store._request_origin_allowed('https://odoo.example.invalid/'))
+        self.assertFalse(store._request_origin_allowed('https://cloned.example.invalid/'))
+        self.env['ir.config_parameter'].sudo().set_param('web.base.url', 'https://cloned.example.invalid')
+        self.assertFalse(store._secret())
+        with self.assertRaises(UserError):
+            store.action_enable()
+
+    def test_module_setup_scope_change_requires_explicit_review(self):
+        store = self.module_validation()
+        store._configure_in_module('synthetic-warehouse-' + 's' * 48)
+        store.warehouse_id = self.second_warehouse
+        self.assertFalse(store._secret())
+        with self.assertRaises(UserError):
+            store.action_enable()
+
+    def test_module_setup_failed_isolation_does_not_save_credentials(self):
+        store = self.module_validation()
+        self.item.company_id = False
+        with self.assertRaises(UserError):
+            store._configure_in_module('synthetic-invalid-scope-' + 's' * 48)
+        self.assertFalse(store._module_credential())
+        self.assertFalse(store.enabled)
+
+    def test_module_secret_revocation_stops_queued_http(self):
+        store = self.module_validation()
+        store._configure_in_module('synthetic-revocation-' + 's' * 48)
+        store.action_enable()
+        service = store.with_user(self.service_user).with_company(self.company).with_context(
+            allowed_company_ids=[self.company.id], **QUIET)
+        service._enqueue_stock()
+        job = store.dispatch_ids
+        store._module_credential().sudo().write({'shared_secret': False})
+        cron = self.env.ref('immortelle_woo_bridge.cron_website_dispatch')
+        with patch('odoo.addons.immortelle_woo_bridge.models.dispatch.requests.post') as http, \
+                patch.object(type(self.env['ir.cron']), '_commit_progress', return_value=60):
+            self.env['immortelle.woo.dispatch'].with_context(cron_id=cron.id)._cron_dispatch()
+        http.assert_not_called()
+        self.assertEqual(job.state, 'pending')
+        self.assertEqual(job.last_error, 'UserError')

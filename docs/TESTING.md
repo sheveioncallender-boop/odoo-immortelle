@@ -5,7 +5,7 @@ This is an unfinished implementation. Local tests are useful evidence, not an en
 ## Established checks
 
 - 32 Python protocol/bundle tests passed.
-- Three plugin PHP files parsed as PHP 8.3; 50 PHP runtime assertions passed in the official PHP-WASM runtime.
+- Three plugin PHP files parsed as PHP 8.3; 87 PHP runtime assertions passed locally in the official PHP-WASM runtime for the 0.3.1 candidate. Native CI results below are tied to their exact commits.
 - WordPress staging installation and activation succeeded with connection synchronization disabled, no secret configured, no stock snapshot and an empty queue.
 - Separate staging isolation checks passed; that guard is not part of the production connector.
 
@@ -41,7 +41,11 @@ BOM tests confirm that selling finished goods preserves the recipe and does not 
 
 ## Required next checks
 
-The 0.3 development patch adds isolated unpaid validation and a pinned WordPress connection identity. Its local PHP suite now passes **66 assertions** and the native suite includes **11 new isolation cases**; record the new CI result before deploying it. This development work does not alter the 0.2.1 deployment evidence above.
+The 0.3.0 deployment was completed after a fresh successful backup: CloudPepper confirmed functional commit `4b286e7b30fd105afacffbc0d47a46cbb8d69501`, Odoo was upgraded to `19.0.0.3.0`, and its validation fields render with accounting/acceptance locked off. WordPress staging was updated to `0.3.0`; synchronization remains off and all ten deployed quarantine checks pass. The approved dedicated service user was saved with only the test company, product viewing, sales/inventory/manufacturing/contact creation and the integration-service role. Accounting, banking and administrator access remain off. No connection or test order has yet been created.
+
+The 0.3.1 candidate adds administrator-only setup instead of mandatory SSH. Local checks pass 32 Python protocol cases and 87 PHP assertions. Twelve additional native Odoo cases cover permissions, secret storage/rotation, isolated reservations without host settings, scope changes, origins, clone identifiers, failed-setup rollback and revoked queued dispatch. Native CI and deployment of this candidate are pending; do not substitute the 0.3.0 evidence for those checks.
+
+The 0.3 development patch adds isolated unpaid validation and a pinned WordPress connection identity. At commit `4b286e7b30fd105afacffbc0d47a46cbb8d69501`, run `47003134583` passed **57 native Odoo tests on Python 3.12 and 3.13**, both module upgrades, **32 Python protocol tests** and **66 PHP assertions**. The 11 added native cases exercise scope, company, customer, accounting and queued-dispatch isolation. Two test-fixture permission errors were corrected by exercising the intended administrator/service-user contexts; production permissions were not broadened. This CI result does not itself change the deployment evidence above or prove connected checkout.
 
 1. Validate the actual deployment's dedicated service account, company scope and scheduled worker configuration. Native field constraints, service operations, upgrade and accounting now pass in disposable CI; HTTP and the cron commit boundary still require a connected test.
 2. Verify and configure the controlled validation mode without falsely certifying the production acceptance gate. Distinguish staging and production identities, destinations and order streams; follow `VALIDATION.md`.

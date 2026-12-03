@@ -18,7 +18,7 @@ class BridgeController(http.Controller):
         store = request.env['immortelle.woo.store'].sudo().search([('key', '=', key), ('active', '=', True)], limit=1)
         if len(raw) > MAX_BODY:
             return request.make_json_response({'error': 'payload_too_large'}, status=413)
-        if not store or not verify_signature(store._secret(), 'POST', request.httprequest.path,
+        if not store or not store._request_origin_allowed(request.httprequest.host_url) or not verify_signature(store._secret(), 'POST', request.httprequest.path,
                                              headers.get('X-IMB-Time'), raw, headers.get('X-IMB-Signature'), time.time()):
             return request.make_json_response({'error': 'unauthorized'}, status=401)
         try:
