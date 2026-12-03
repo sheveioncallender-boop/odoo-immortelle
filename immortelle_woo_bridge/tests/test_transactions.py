@@ -781,7 +781,9 @@ class TestBridgeTransactions(AccountTestInvoicingCommon):
     def test_revoked_validation_scope_stops_queued_http(self):
         store = self.validation_store()
         store.action_enable()
-        store._enqueue_stock()
+        service = store.with_user(self.service_user).with_company(self.company).with_context(
+            allowed_company_ids=[self.company.id], **QUIET)
+        service._enqueue_stock()
         job = store.dispatch_ids
         os.environ.pop('IMMORTELLE_WOO_VALIDATION_SCOPE')
         cron = self.env.ref('immortelle_woo_bridge.cron_website_dispatch')
