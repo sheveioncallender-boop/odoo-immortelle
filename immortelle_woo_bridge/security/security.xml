@@ -1,0 +1,13 @@
+<odoo>
+  <record id="group_bridge_service" model="res.groups"><field name="name">Immortelle Website Integration Service</field></record>
+  <record id="rule_store_company" model="ir.rule"><field name="name">Website connections by company</field><field name="model_id" ref="model_immortelle_woo_store"/><field name="domain_force">[('company_id', 'in', company_ids)]</field></record>
+  <record id="rule_mapping_company" model="ir.rule"><field name="name">Website mappings by company</field><field name="model_id" ref="model_immortelle_woo_mapping"/><field name="domain_force">[('company_id', 'in', company_ids)]</field></record>
+  <record id="rule_order_company" model="ir.rule"><field name="name">Website orders by company</field><field name="model_id" ref="model_immortelle_woo_order"/><field name="domain_force">[('company_id', 'in', company_ids)]</field></record>
+  <record id="rule_gateway_company" model="ir.rule"><field name="name">Website gateway mappings by company</field><field name="model_id" ref="model_immortelle_woo_gateway"/><field name="domain_force">[('company_id', 'in', company_ids)]</field></record>
+  <record id="rule_customer_company" model="ir.rule"><field name="name">Website customer links by company</field><field name="model_id" ref="model_immortelle_woo_customer"/><field name="domain_force">[('company_id', 'in', company_ids)]</field></record>
+  <record id="rule_bundle_company" model="ir.rule"><field name="name">Website bundles by company</field><field name="model_id" ref="model_immortelle_woo_bundle"/><field name="domain_force">[('company_id', 'in', company_ids)]</field></record>
+  <record id="rule_bundle_slot_company" model="ir.rule"><field name="name">Website bundle slots by company</field><field name="model_id" ref="model_immortelle_woo_bundle_slot"/><field name="domain_force">[('company_id', 'in', company_ids)]</field></record>
+  <record id="rule_bundle_packaging_company" model="ir.rule"><field name="name">Website bundle packaging by company</field><field name="model_id" ref="model_immortelle_woo_bundle_packaging"/><field name="domain_force">[('company_id', 'in', company_ids)]</field></record>
+  <record id="rule_dispatch_company" model="ir.rule"><field name="name">Website deliveries by company</field><field name="model_id" ref="model_immortelle_woo_dispatch"/><field name="domain_force">[('company_id', 'in', company_ids)]</field></record>
+  <record id="rule_credential_company" model="ir.rule"><field name="name">Private website configuration by company</field><field name="model_id" ref="model_immortelle_woo_credential"/><field name="domain_force">[('company_id', 'in', company_ids)]</field></record>
+</odoo>
