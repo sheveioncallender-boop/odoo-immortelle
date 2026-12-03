@@ -49,7 +49,9 @@ Leave the acceptance checkbox clear for validation. Production commissioning sti
 
 ## Staging isolation and release order
 
-The current staging quarantine still blocks checkout and outbound Odoo calls. Installing this draft does not remove it. After code verification and the exact isolated company/user/secret are configured, adapt that guard only for the approved test connection route and test queue actions. Keep mail, marketing, live gateways, general scheduled work and old queues blocked. This requires an explicit reviewed hosting change; never remove the whole guard.
+The private staging quarantine 1.2.0 supports a nonce-protected administrator control for an approved one-hour test window, bound to the saved site/key/secret and install path. It permits only the exact signed unpaid synthetic order route and signed stock replies. Outside the window both directions are blocked; the original connector HMAC verification still runs. A separate administrator button sends one eligible selected order without releasing copied scheduled work. Checkout, mail, marketing, live gateways, general scheduled work and old queues remain blocked. The guard is not shipped in the production connector.
+
+On 2 December 2026 (Trinidad time), secure pairing, native manufacturing, signed stock delivery, manual unpaid order reservation, duplicate resend, cancellation, shortage rejection and corrected-order retry passed against the isolated company. Both test orders were cancelled, reservations released, final stock acknowledged, both endpoints paused and the window closed. Detailed private record references stay outside Git. See `TESTING.md` for the limits of this evidence.
 
 Run a reservation, duplicate update, unpaid cancellation, shortage and warehouse/location test through the actual staging checkout. Reconcile the resulting Odoo sale/delivery references and stock effects in the test company. Retain the test connection and audit history; create a separate production connection later.
 
@@ -57,4 +59,4 @@ Actual gateway sandbox, taxes/promotions, refunds, gift cards, accounting/settle
 
 ## Existing 0.2 installations
 
-Both deployed connectors are unconfigured and disabled, so no connection-history migration is required for this project. A commissioned legacy installation without a stored scope must undergo reviewed migration; the plugin deliberately refuses to guess or silently adopt its identity. Never reset its cutover or reuse staged orders as production history.
+The deployed 0.3.1 test connection is commissioned and currently paused. Preserve its identity, cutover, order history and stock sequence when resuming; do not recreate it. The earlier 0.2 installation was uncommissioned when upgraded. A commissioned legacy installation without a stored scope must undergo reviewed migration; the plugin deliberately refuses to guess or silently adopt its identity. Never reset its cutover or reuse staged orders as production history.
