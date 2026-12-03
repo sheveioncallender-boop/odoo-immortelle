@@ -5,7 +5,7 @@ This is an unfinished implementation. Local tests are useful evidence, not an en
 ## Established checks
 
 - 32 Python protocol/bundle tests passed.
-- Three plugin PHP files parsed as PHP 8.3; 34 PHP runtime assertions passed in the official PHP-WASM runtime.
+- Three plugin PHP files parsed as PHP 8.3; 50 PHP runtime assertions passed in the official PHP-WASM runtime.
 - WordPress staging installation and activation succeeded with connection synchronization disabled, no secret configured, no stock snapshot and an empty queue.
 - Separate staging isolation checks passed; that guard is not part of the production connector.
 
@@ -15,11 +15,33 @@ Source commit `18355b04fa0cbd447a6d3dae0364cb86d02492f3` was added through Cloud
 
 The Odoo app catalog was refreshed and **Immortelle WooCommerce Bridge** installed successfully in the authorized existing Odoo 19 instance. The **Website Sync** application and its order list, connection list and connection/accounting form render successfully for the administrator.
 
-Both lists are empty. The unsaved connection form confirmed synchronization, acceptance, automatic invoices and automatic payments are off, with tax policy unverified. That form was discarded; no connection or test transaction was created. This proves initial installation and basic administrator views only. Service-user permissions, field constraints under real transactions, scheduled processing and accounting behavior still require testing.
+Both lists are empty. The unsaved connection form confirmed synchronization, acceptance, automatic invoices and automatic payments are off, with tax policy unverified. That form was discarded; no connection or test transaction was created.
+
+Patch `19.0.0.2.1`, source commit `c67083baf07ad7c5b7dd6d2b464348457d852363`, was subsequently deployed through CloudPepper and upgraded in Odoo after another completed backup. The module reports Installed; Website Sync views load and both lists remain empty. Automatic repository-wide upgrades and requirements installation remain off. No business transaction or product/BOM change was made by deployment.
+
+## Native transaction verification — 2 December 2026
+
+A disposable PostgreSQL 16 database, synthetic company and dedicated service user were used with Odoo source revision `4056fa8036ddad11c898cd775b7fa21ba4f8a5de`. The existing Odoo database and WordPress orders were not used for these tests.
+
+At commit `c67083baf07ad7c5b7dd6d2b464348457d852363`, all **46 native Odoo tests passed on Python 3.12 and 3.13**, followed by a successful module upgrade in each runtime. GitHub Actions run `46997414443` passed all three jobs, including the 50 PHP handler assertions. The native suite includes a TTD invoice and receipt using Odoo's synthetic transaction-date exchange rate and native receivable reconciliation; the test rate is not a proposed business exchange rate.
+
+The tests exercise real Odoo sales, stock reservations, warehouse changes, cancellations/expiry, native kits, manufacturing component consumption, included taxes, invoices, posted receipts, reconciliation, duplicate protection and dispatch acknowledgement/retry behavior. Only outbound HTTP and the cron commit boundary are replaced with test doubles. This does not prove concurrent workers or the installed Woo theme/gateway flow.
+
+The native tests found and drove these corrections:
+
+- Check actual reserved quantities, not just the picking's Assigned status.
+- Select the stock revision sequence by its installed identity across companies; never emit revision zero.
+- Check required service-user model permissions before activation, including Contact Creation.
+- Enforce conversion precision and keep approval evidence on approved product mappings.
+- Detect a capture already linked to another order before posting a second receipt.
+- Hold an order closed short for review before invoicing unshipped units.
+- Allow the untouched-warehouse operation when the optional Purchase Stock addon is absent.
+
+BOM tests confirm that selling finished goods preserves the recipe and does not consume ingredients again. Native manufacturing consumes the Odoo BOM components at the selected stock location and updates the finished-product availability; only that availability is published to WooCommerce.
 
 ## Required next checks
 
-1. Complete module upgrade, field-constraint, record-rule, service-permission and scheduled-job testing. Initial installation and basic administrator views now pass.
+1. Validate the actual deployment's dedicated service account, company scope and scheduled worker configuration. Native field constraints, service operations, upgrade and accounting now pass in disposable CI; HTTP and the cron commit boundary still require a connected test.
 2. Implement a controlled validation mode without falsely certifying the production acceptance gate. Distinguish staging and production identities, destinations and order streams.
 3. Refresh and approve each product/variant mapping using Odoo identity, size, scent, colour and sale unit. Resolve ambiguous or restricted items. Verify existing kit/BOM routes and packaging once.
 4. Exercise new pending orders, successful reservations, captures, failed payments, order-pay retries, duplicate/out-of-order delivery, cancellation, expiry and late captures.
