@@ -17,7 +17,7 @@ Odoo owns product identity, internal references, inventory, reservations, recipe
 - `docs/TESTING.md`: verification scope and remaining acceptance work.
 - `docs/VALIDATION.md`: isolated, unpaid staging mode and clone-safe connection identity.
 
-Development versions: Odoo `19.0.0.3.1`, WordPress `0.3.1`. Verified deployment: Odoo `19.0.0.3.0` and disabled staging WordPress `0.3.0`. The 0.3.1 patch adds administrator setup without requiring SSH; its deployment and native test results must be verified separately. Protocol schema: `2`.
+Verified installed versions: Odoo `19.0.0.3.1`, WordPress staging `0.3.1`, functional commit `5edbaa844ec521534059a256aa27ac4b045c56e6`. Administrator setup is available without SSH. Synchronization remains disabled pending secure pairing and connected acceptance. Protocol schema: `2`.
 
 The addon and plugin start with synchronization disabled. Installation does not constitute activation or acceptance. No product mappings, customer records, reconciliation exports, real order payloads, private credentials or database backups belong in this repository.
 
