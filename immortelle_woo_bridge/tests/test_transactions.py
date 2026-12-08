@@ -1085,7 +1085,15 @@ class TestBridgeTransactions(AccountTestInvoicingCommon):
             'bom_line_ids': [Command.create({'product_id': self.item2.id, 'product_qty': 1})]})
         with self.assertRaisesRegex(UserError, 'company-specific'):
             executor._accept(self.payload(customer_id=0))
-        self.assertEqual(self.free(), 10)
+        # A phantom BOM changes computed availability to component capacity.
+        # Inspect physical quants to prove the rejected import moved/reserved nothing.
+        quants = self.env['stock.quant'].search([
+            ('location_id', '=', self.warehouse.lot_stock_id.id),
+            ('product_id', 'in', (self.item | self.item2).ids)])
+        self.assertEqual(sum(quants.filtered(lambda q: q.product_id == self.item).mapped('quantity')), 10)
+        self.assertEqual(sum(quants.filtered(lambda q: q.product_id == self.item2).mapped('quantity')), 30)
+        self.assertEqual(sum(quants.mapped('reserved_quantity')), 0)
+        self.assertFalse(self.env['immortelle.woo.order'].search([('store_id', '=', store.id)]))
 
     def test_inactive_execution_user_blocks_import_expiry_and_queued_http(self):
         record, _ = self.accept()
