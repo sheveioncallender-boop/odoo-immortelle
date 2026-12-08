@@ -17,9 +17,9 @@ Odoo owns product identity, internal references, inventory, reservations, recipe
 - `docs/TESTING.md`: verification scope and remaining acceptance work.
 - `docs/VALIDATION.md`: isolated, unpaid staging mode and clone-safe connection identity.
 
-Odoo `19.0.0.3.2` adds existing-Administrator execution and a paused, audited reassignment without creating another user. WordPress remains `0.3.1` with schema `2`; no WordPress deployment is needed for this change. The new Odoo build requires CI verification and a backed-up module upgrade before use.
+Odoo `19.0.0.3.2` adds existing-Administrator execution and a paused, audited reassignment without creating another user. WordPress remains `0.3.1` with schema `2`; no WordPress deployment is needed for this change. The Odoo update passed CI and was deployed on 8 December 2026 after a completed backup; the existing connection remains paused.
 
-Last verified installed versions: Odoo `19.0.0.3.1`, WordPress staging `0.3.1`, functional commit `5edbaa844ec521534059a256aa27ac4b045c56e6`. Administrator setup is available without SSH. Secure pairing and a controlled signed order/stock test passed on 2 December 2026 (Trinidad time). Both endpoints were paused after cleanup; full storefront acceptance remains outstanding. Protocol schema: `2`.
+Verified installed versions: Odoo `19.0.0.3.2`, WordPress staging `0.3.1`, Odoo functional commit `10de973fecdd3209b903e5541acd3bd0561042a0`. Administrator setup is available without SSH. Secure pairing and a controlled signed order/stock test passed on 2 December 2026 (Trinidad time). Both endpoints were paused after cleanup; full storefront acceptance remains outstanding. Protocol schema: `2`.
 
 The addon and plugin start with synchronization disabled. Installation does not constitute activation or acceptance. No product mappings, customer records, reconciliation exports, real order payloads, private credentials or database backups belong in this repository.
 

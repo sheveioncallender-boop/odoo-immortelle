@@ -61,4 +61,4 @@ Actual gateway sandbox, taxes/promotions, refunds, gift cards, accounting/settle
 
 ## Existing 0.2 installations
 
-The deployed 0.3.1 test connection is commissioned and currently paused. Preserve its identity, cutover, order history and stock sequence when resuming; do not recreate it. The earlier 0.2 installation was uncommissioned when upgraded. A commissioned legacy installation without a stored scope must undergo reviewed migration; the plugin deliberately refuses to guess or silently adopt its identity. Never reset its cutover or reuse staged orders as production history.
+The test connection is commissioned and currently paused; Odoo 0.3.2 is installed and WordPress remains 0.3.1. Preserve its identity, cutover, order history and stock sequence when resuming; do not recreate it. The earlier 0.2 installation was uncommissioned when upgraded. A commissioned legacy installation without a stored scope must undergo reviewed migration; the plugin deliberately refuses to guess or silently adopt its identity. Never reset its cutover or reuse staged orders as production history.
