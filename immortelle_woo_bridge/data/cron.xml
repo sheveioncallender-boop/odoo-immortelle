@@ -1,0 +1,11 @@
+<odoo noupdate="1">
+  <record id="stock_sequence" model="ir.sequence"><field name="name">Website stock revision</field><field name="code">immortelle.woo.stock</field><field name="implementation">standard</field><field name="padding">1</field></record>
+  <record id="cron_website_sync" model="ir.cron">
+    <field name="name">Immortelle: website reconciliation</field><field name="model_id" ref="model_immortelle_woo_store"/>
+    <field name="state">code</field><field name="code">model._cron_sync()</field><field name="interval_number">1</field><field name="interval_type">minutes</field><field name="active">True</field>
+  </record>
+  <record id="cron_website_dispatch" model="ir.cron">
+    <field name="name">Immortelle: retry website deliveries</field><field name="model_id" ref="model_immortelle_woo_dispatch"/>
+    <field name="state">code</field><field name="code">model._cron_dispatch()</field><field name="interval_number">1</field><field name="interval_type">minutes</field><field name="active">True</field>
+  </record>
+</odoo>
