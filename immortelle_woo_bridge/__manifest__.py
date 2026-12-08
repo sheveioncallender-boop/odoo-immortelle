@@ -1,6 +1,6 @@
 {
     'name': 'Immortelle WooCommerce Bridge',
-    'version': '19.0.0.3.1',
+    'version': '19.0.0.3.2',
     'summary': 'Odoo-owned catalog mapping, website reservations and audited imports',
     'license': 'LGPL-3',
     'depends': ['sale_stock', 'sale_mrp', 'account'],

@@ -1,7 +1,7 @@
 """Unpaid staging validation in an explicitly pinned, isolated Odoo company.
 
 This is not production acceptance and cannot be promoted into a production
-connection. Server configuration must authorize the exact test scope first.
+connection. Secure module or server configuration pins the test scope first.
 """
 import json
 import os
@@ -17,11 +17,12 @@ class ValidationStore(models.Model):
 
     validation_mode = fields.Boolean(
         default=False, copy=False,
-        help='Unpaid synthetic staging orders only, in a separate company pinned by server configuration. This does not certify production acceptance.')
+        help='Unpaid synthetic staging orders only, in a separate company pinned by secure configuration. This does not certify production acceptance.')
 
     def _check_validation_scope(self, payload=None):
         self.ensure_one()
         module_configuration = self._check_module_configuration()
+        self._check_execution_user()
         if not self.validation_mode:
             if self.key.startswith('validation_'):
                 raise UserError('Validation connection keys cannot be used for production.')
@@ -37,8 +38,9 @@ class ValidationStore(models.Model):
             raise UserError('The exact validation company, website, connection key and secret name must be authorized in server configuration.')
         if self.company_id == self.env.ref('base.main_company'):
             raise UserError('Validation cannot use the main business company.')
-        if set(self.user_id.company_ids.ids) != {self.company_id.id}:
-            raise UserError('The validation service user must have access only to the isolated test company.')
+        pinned_administrator = module_configuration and self.user_id.has_group('base.group_system')
+        if not pinned_administrator and set(self.user_id.company_ids.ids) != {self.company_id.id}:
+            raise UserError('A non-administrator validation user must have access only to the isolated test company.')
         if self.auto_payments or self.auto_invoices or self.acceptance_complete:
             raise UserError('Validation must keep automatic accounting and production acceptance off.')
         if not module_configuration and self.sudo().secret_env == 'IMMORTELLE_WOO_SHARED_SECRET':

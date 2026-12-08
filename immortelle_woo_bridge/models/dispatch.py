@@ -5,7 +5,6 @@ import requests
 from odoo import api, fields, models
 from odoo.exceptions import UserError
 from ..core import ReviewRequired, signature
-from .bridge import QUIET
 
 
 class Dispatch(models.Model):
@@ -43,7 +42,7 @@ class Dispatch(models.Model):
             if newer:
                 job.write({'state':'superseded'})
             else:
-                store = job.store_id.with_user(job.store_id.user_id).with_company(job.company_id).with_context(allowed_company_ids=[job.company_id.id], **QUIET)
+                store = job.store_id
                 store.invalidate_recordset()
                 if not store.enabled:
                     continue
@@ -51,6 +50,7 @@ class Dispatch(models.Model):
                 path = '/wp-json/immortelle-bridge/v1/stock'
                 body = job.body.encode()
                 try:
+                    store = store._execution_store()
                     store._check_validation_scope()
                     response = requests.post(store.website_url.rstrip('/') + path, data=body,
                         headers={'Content-Type':'application/json','X-IMB-Time':stamp,

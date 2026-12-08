@@ -6,7 +6,7 @@ import re
 from datetime import timedelta
 from urllib.parse import urlparse
 
-from odoo import api, fields, models, _
+from odoo import SUPERUSER_ID, api, fields, models, _
 from odoo.exceptions import UserError, ValidationError
 from odoo.fields import Command
 from odoo.tools.float_utils import float_compare, float_round
@@ -49,7 +49,8 @@ class BridgeStore(models.Model):
     cutover_at = fields.Datetime(help='UTC. New orders only. Never backdate after activation.')
     website_url = fields.Char(required=True, default='https://immortellett.com')
     secret_env = fields.Char(required=True, default='IMMORTELLE_WOO_SHARED_SECRET', groups='base.group_system')
-    user_id = fields.Many2one('res.users', string='Dedicated integration user', required=True)
+    user_id = fields.Many2one('res.users', string='Execution user', required=True,
+                             help='Existing internal user. Administrator is supported through secure module setup; no additional user is required.')
     warehouse_id = fields.Many2one('stock.warehouse', required=True, check_company=True)
     team_id = fields.Many2one('crm.team', check_company=True, string='Online sales team')
     pricelist_ids = fields.Many2many('product.pricelist', string='Approved currency pricelists', check_company=True)
@@ -96,6 +97,22 @@ class BridgeStore(models.Model):
         self.env.cr.execute('SELECT id FROM immortelle_woo_store WHERE id=%s FOR UPDATE', [self.id])
         self.invalidate_recordset()
 
+    def _check_execution_user(self):
+        self.ensure_one()
+        user = self.user_id
+        if not user.active or user.share or user.id == SUPERUSER_ID or self.company_id not in user.company_ids:
+            raise UserError('Choose an active internal execution user with access to this company. The system superuser is not permitted.')
+        if user.has_group('base.group_system') and not self._module_credential():
+            raise UserError('Administrator execution requires secure module setup pinned to the exact connection scope.')
+
+    def _execution_store(self):
+        self.ensure_one()
+        self._check_execution_user()
+        # Do not inherit a browser/cron superuser flag or its selected companies.
+        # The external API still exposes only the fixed signed order operation.
+        return self.with_user(self.user_id).sudo(False).with_context(
+            allowed_company_ids=[self.company_id.id], **QUIET).with_company(self.company_id)
+
     def _readiness(self):
         self.ensure_one()
         self._check_validation_scope()
@@ -109,12 +126,10 @@ class BridgeStore(models.Model):
             raise UserError('Delivery reservations must be At Confirmation.')
         if self.warehouse_id.delivery_steps != 'ship_only':
             raise UserError('This release requires the verified one-step delivery warehouse.')
-        if self.user_id.id in (1, 2):
-            raise UserError('Use a dedicated integration user, not Administrator.')
-        service = self.with_user(self.user_id).with_context(
-            allowed_company_ids=[self.company_id.id]).with_company(self.company_id)
+        service = self._execution_store()
         for model, operation in [('res.partner', 'create'), ('sale.order', 'create'),
-                                 ('sale.order.line', 'create'), ('stock.picking', 'write')]:
+                                 ('sale.order.line', 'create'), ('stock.picking', 'write'),
+                                 ('immortelle.woo.dispatch', 'create')]:
             service.env[model].check_access(operation)
         if self.auto_payments:
             service.env['account.payment'].check_access('create')
@@ -230,9 +245,14 @@ class BridgeStore(models.Model):
         if not self.env.context.get('cron_id'):
             raise ReviewRequired('Reconciliation must run from the scheduled worker')
         for store in self.sudo().search([('enabled', '=', True)]):
-            store = store.with_user(store.user_id).with_company(store.company_id).with_context(allowed_company_ids=[store.company_id.id], **QUIET)
-            store._lock()
-            if not store.enabled:
+            try:
+                store = store._execution_store()
+                store._lock()
+                if not store.enabled:
+                    continue
+                store._check_validation_scope()
+            except (UserError, ValidationError, ReviewRequired) as exc:
+                store.sudo().write({'stock_error': str(exc)[:1000], 'stock_dirty': True})
                 continue
             for record in store.env['immortelle.woo.order'].search([('store_id', '=', store.id), ('state', '=', 'ready')], limit=100):
                 try:

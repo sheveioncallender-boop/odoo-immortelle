@@ -16,7 +16,7 @@ access_bundle_slot_admin,Bundle slot administrator,model_immortelle_woo_bundle_s
 access_bundle_slot_service,Bundle slot service reader,model_immortelle_woo_bundle_slot,group_bridge_service,1,0,0,0
 access_bundle_packaging_admin,Bundle packaging administrator,model_immortelle_woo_bundle_packaging,base.group_system,1,1,1,1
 access_bundle_packaging_service,Bundle packaging service reader,model_immortelle_woo_bundle_packaging,group_bridge_service,1,0,0,0
-access_dispatch_admin,Outbound audit administrator,model_immortelle_woo_dispatch,base.group_system,1,0,0,0
+access_dispatch_admin,Outbound audit administrator,model_immortelle_woo_dispatch,base.group_system,1,1,1,0
 access_dispatch_service,Outbound delivery service,model_immortelle_woo_dispatch,group_bridge_service,1,1,1,0
 access_credential_admin,Private configuration administrator,model_immortelle_woo_credential,base.group_system,1,0,0,0
 access_setup_admin,Connection setup administrator,model_immortelle_woo_setup,base.group_system,1,1,1,1

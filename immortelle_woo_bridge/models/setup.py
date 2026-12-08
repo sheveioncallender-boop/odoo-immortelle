@@ -7,7 +7,7 @@ credential has been configured.
 """
 from urllib.parse import urlparse
 
-from odoo import fields, models
+from odoo import SUPERUSER_ID, fields, models
 from odoo.exceptions import AccessError, UserError
 
 
@@ -30,6 +30,9 @@ class ModuleSetupStore(models.Model):
 
     credential_source = fields.Char(compute='_compute_credential_status', groups='base.group_system')
     secret_configured = fields.Boolean(compute='_compute_credential_status', groups='base.group_system')
+    previous_executor_id = fields.Many2one('res.users', readonly=True, copy=False, groups='base.group_system')
+    executor_changed_by = fields.Many2one('res.users', readonly=True, copy=False, groups='base.group_system')
+    executor_changed_at = fields.Datetime(readonly=True, copy=False, groups='base.group_system')
 
     def _module_credential(self):
         self.ensure_one()
@@ -83,6 +86,37 @@ class ModuleSetupStore(models.Model):
         return {'type': 'ir.actions.act_window', 'name': 'Secure connection setup',
                 'res_model': 'immortelle.woo.setup', 'view_mode': 'form', 'target': 'new',
                 'context': {'default_store_id': self.id}}
+
+    def action_use_current_administrator(self):
+        """Explicit paused reassignment; never read or return the paired secret."""
+        self.ensure_one()
+        self._require_setup_administrator()
+        administrator = self.env.user
+        if administrator.id == SUPERUSER_ID or not administrator.has_group('base.group_system'):
+            raise AccessError('Sign in as the existing Administrator without superuser mode to change the execution user.')
+        self._lock()
+        if self.enabled:
+            raise UserError('Pause the connection before changing its execution user.')
+        # Require the entire OLD scope to match first. This action must not repair
+        # a copied database, changed host, warehouse, company or revoked secret.
+        credential = self._check_module_configuration()
+        if not credential:
+            raise UserError('Complete secure module setup before reassigning the execution user.')
+        if self.user_id == administrator:
+            self._readiness()
+            return {'type': 'ir.actions.client', 'tag': 'reload'}
+        with self.env.cr.savepoint():
+            previous = self.user_id
+            self.write({'user_id': administrator.id})
+            credential.sudo().write({
+                'scope': self._module_scope(),
+                'configured_by': administrator.id, 'configured_at': fields.Datetime.now(),
+            })
+            self._readiness()
+            self.write({'previous_executor_id': previous.id, 'executor_changed_by': administrator.id,
+                        'executor_changed_at': fields.Datetime.now()})
+        self.invalidate_recordset(['credential_source', 'secret_configured'])
+        return {'type': 'ir.actions.client', 'tag': 'reload'}
 
     def _configure_in_module(self, shared_secret):
         self.ensure_one()

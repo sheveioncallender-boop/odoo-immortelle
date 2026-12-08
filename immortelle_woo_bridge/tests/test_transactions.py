@@ -933,3 +933,193 @@ class TestBridgeTransactions(AccountTestInvoicingCommon):
         http.assert_not_called()
         self.assertEqual(job.state, 'pending')
         self.assertEqual(job.last_error, 'UserError')
+
+    def administrator_validation(self):
+        store = self.module_validation()
+        store._configure_in_module('synthetic-admin-transition-' + 'a' * 48)
+        administrator = self.env.ref('base.user_admin').sudo()
+        administrator.write({'company_ids': [Command.link(self.company.id)]})
+        return store.with_user(administrator).sudo(False)
+
+    def test_administrator_reassignment_preserves_history_without_new_user(self):
+        store = self.administrator_validation()
+        store.action_enable()
+        payload = self.payload(customer_id=0)
+        old_executor = store._execution_store()
+        old_executor._accept(payload)
+        old_executor._accept(dict(payload, revision=2, status='cancelled'))
+        old_executor._enqueue_stock()
+        store.action_pause()
+        orders = self.env['immortelle.woo.order'].search([('store_id', '=', store.id)])
+        identity = (store.key, store.company_id.id, store.warehouse_id.id, store.website_url,
+                    store.cutover_at, store.stock_sequence, store.commissioned)
+        secret = store._secret()
+        users_before = self.env['res.users'].sudo().with_context(active_test=False).search([]).ids
+        self.service_user.active = False
+        action = store.action_use_current_administrator()
+        self.assertNotIn(secret, str(action))
+        self.assertEqual(store.user_id, self.env.ref('base.user_admin'))
+        self.assertEqual(store.previous_executor_id, self.service_user)
+        self.assertEqual(store.executor_changed_by, store.user_id)
+        self.assertTrue(store.executor_changed_at)
+        self.assertEqual(store._secret(), secret)
+        self.assertEqual((store.key, store.company_id.id, store.warehouse_id.id, store.website_url,
+                          store.cutover_at, store.stock_sequence, store.commissioned), identity)
+        self.assertEqual(self.env['res.users'].sudo().with_context(active_test=False).search([]).ids, users_before)
+        self.assertFalse(self.service_user.active)
+        self.assertFalse(store.enabled)
+        self.assertEqual(orders.sale_id.state, 'cancel')
+        store.action_enable()
+        executor = store._execution_store()
+        new_payload = self.payload(customer_id=0, order_id=10002)
+        self.assertTrue(executor._accept(new_payload)['reserved'])
+        self.assertEqual(executor._accept(new_payload)['result'], 'duplicate')
+        self.assertEqual(self.free(), 9)
+        executor._enqueue_stock()
+        self.assertEqual(len(store.dispatch_ids), 2)
+        executor._accept(dict(new_payload, revision=2, status='cancelled'))
+        self.assertEqual(self.free(), 10)
+        records = self.env['immortelle.woo.order'].search([('store_id', '=', store.id)])
+        self.assertEqual(len(records), 2)
+        self.assertFalse(records.payment_id)
+        self.assertFalse(records.sale_id.invoice_ids)
+
+    def test_administrator_execution_drops_sudo_and_other_companies(self):
+        store = self.administrator_validation()
+        store.action_use_current_administrator()
+        main = self.env.ref('base.main_company')
+        self.assertIn(main, store.user_id.company_ids)
+        executor = store.sudo().with_context(allowed_company_ids=[main.id, self.company.id])._execution_store()
+        self.assertFalse(executor.env.su)
+        self.assertEqual(executor.env.uid, store.user_id.id)
+        self.assertEqual(executor.env.company, self.company)
+        self.assertEqual(executor.env.companies, self.company)
+        business_warehouse = self.env['stock.warehouse'].sudo().search([('company_id', '=', main.id)], limit=1)
+        self.assertTrue(business_warehouse)
+        self.assertFalse(executor.env['stock.warehouse'].search([('id', '=', business_warehouse.id)]))
+        with self.assertRaises(AccessError):
+            business_warehouse.with_env(executor.env).write({'name': 'Forbidden change'})
+
+    def test_administrator_reassignment_requires_pause_and_administrator(self):
+        store = self.administrator_validation()
+        with self.assertRaises(AccessError):
+            store.with_user(self.service_user).action_use_current_administrator()
+        store.action_enable()
+        with self.assertRaisesRegex(UserError, 'Pause'):
+            store.action_use_current_administrator()
+        self.assertEqual(store.user_id, self.service_user)
+
+    def test_administrator_reassignment_cannot_repair_scope_or_clone(self):
+        store = self.administrator_validation()
+        credential = store._module_credential()
+        original = copy.deepcopy(credential.scope)
+        store.warehouse_id = self.second_warehouse
+        with self.assertRaisesRegex(UserError, 'no longer matches'):
+            store.action_use_current_administrator()
+        self.assertEqual(credential.scope, original)
+        store.warehouse_id = self.warehouse
+        params = self.env['ir.config_parameter'].sudo()
+        params.set_param('database.uuid', 'synthetic-clone-reassignment-must-fail')
+        with self.assertRaisesRegex(UserError, 'no longer matches'):
+            store.action_use_current_administrator()
+        self.assertEqual(store.user_id, self.service_user)
+        self.assertFalse(store.executor_changed_at)
+
+    def test_administrator_reassignment_rolls_back_invalid_validation(self):
+        store = self.administrator_validation()
+        original = copy.deepcopy(store._module_credential().scope)
+        self.item.company_id = False
+        with self.assertRaisesRegex(UserError, 'company-specific'):
+            store.action_use_current_administrator()
+        self.assertEqual(store.user_id, self.service_user)
+        self.assertEqual(store._module_credential().scope, original)
+        self.assertFalse(store.executor_changed_at)
+        self.assertFalse(store.enabled)
+
+    def test_administrator_requires_explicit_module_scope_and_rejects_superuser(self):
+        store = self.validation_store().sudo()
+        administrator = self.env.ref('base.user_admin').sudo()
+        administrator.company_ids = [Command.link(self.company.id)]
+        store.user_id = administrator
+        with self.assertRaisesRegex(UserError, 'secure module setup'):
+            store.action_enable()
+        with self.assertRaises(UserError):
+            store.with_user(administrator).action_use_current_administrator()
+        root = self.env.ref('base.user_root').sudo()
+        root.company_ids = [Command.link(self.company.id)]
+        store.user_id = root
+        with self.assertRaisesRegex(UserError, 'system superuser'):
+            store._execution_store()
+
+    def test_administrator_validation_still_blocks_real_customers_and_accounting(self):
+        store = self.administrator_validation()
+        store.action_use_current_administrator()
+        store.action_enable()
+        executor = store._execution_store()
+        for payload in (self.payload(), self.capture(self.payload(customer_id=0)),
+                        self.payload(customer_id=0, billing={'country': 'TT', 'email': 'real@example.com'})):
+            with self.subTest(captured=payload['payment']['captured']), self.assertRaises(ReviewRequired):
+                executor._accept(payload)
+        self.assertFalse(self.env['immortelle.woo.order'].search([('store_id', '=', store.id)]))
+        for field in ('auto_invoices', 'auto_payments', 'acceptance_complete'):
+            with self.subTest(field=field), self.assertRaises(UserError):
+                store.write({field: True})
+            self.assertFalse(store[field])
+        self.assertEqual(self.free(), 10)
+
+    def test_administrator_validation_rechecks_products_and_bom_components(self):
+        store = self.administrator_validation()
+        store.action_use_current_administrator()
+        store.action_enable()
+        executor = store._execution_store()
+        self.item.company_id = False
+        with self.assertRaisesRegex(UserError, 'company-specific'):
+            executor._accept(self.payload(customer_id=0))
+        with self.assertRaises(UserError):
+            executor._stock_payload()
+        self.item.company_id = self.company
+        self.item2.company_id = False
+        self.env['mrp.bom'].create({
+            'product_tmpl_id': self.item.product_tmpl_id.id, 'product_id': self.item.id,
+            'type': 'phantom', 'product_qty': 1, 'company_id': self.company.id,
+            'bom_line_ids': [Command.create({'product_id': self.item2.id, 'product_qty': 1})]})
+        with self.assertRaisesRegex(UserError, 'company-specific'):
+            executor._accept(self.payload(customer_id=0))
+        self.assertEqual(self.free(), 10)
+
+    def test_inactive_execution_user_blocks_import_expiry_and_queued_http(self):
+        record, _ = self.accept()
+        record.hold_until = fields.Datetime.now() - timedelta(hours=1)
+        self.service._enqueue_stock()
+        job = self.store.dispatch_ids
+        self.service_user.active = False
+        with self.assertRaises(UserError):
+            self.service._accept(self.payload(order_id=10002))
+        with self.assertRaises(UserError):
+            self.service._stock_payload()
+        cron = self.env.ref('immortelle_woo_bridge.cron_website_sync')
+        with patch('odoo.addons.immortelle_woo_bridge.models.dispatch.requests.post') as http, \
+                patch.object(type(self.env['ir.cron']), '_commit_progress', return_value=60):
+            self.env['immortelle.woo.store'].with_context(cron_id=cron.id)._cron_sync()
+        http.assert_not_called()
+        self.assertEqual(record.sale_id.state, 'sale')
+        self.assertEqual(job.state, 'pending')
+        self.assertEqual(job.last_error, 'UserError')
+        self.assertEqual(self.free(), 9)
+
+    def test_administrator_production_configuration_uses_existing_account(self):
+        store = self.store.sudo()
+        store.action_pause()
+        self.env['ir.config_parameter'].sudo().set_param('web.base.url', 'https://odoo.example.invalid')
+        store._configure_in_module('synthetic-production-admin-' + 'p' * 48)
+        administrator = self.env.ref('base.user_admin').sudo()
+        administrator.company_ids = [Command.link(self.company.id)]
+        store = store.with_user(administrator).sudo(False)
+        store.action_use_current_administrator()
+        store.action_enable()
+        executor = store._execution_store()
+        before = (self.item.name, self.item.default_code, self.item.standard_price)
+        self.assertTrue(executor._accept(self.payload())['reserved'])
+        executor._enqueue_stock()
+        self.assertEqual(json.loads(store.dispatch_ids.body)['products'][0]['quantity'], 9)
+        self.assertEqual((self.item.name, self.item.default_code, self.item.standard_price), before)

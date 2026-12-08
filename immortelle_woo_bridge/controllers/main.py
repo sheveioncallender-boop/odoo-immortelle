@@ -5,7 +5,6 @@ from odoo import http
 from odoo.http import request
 from odoo.exceptions import UserError, ValidationError
 from ..core import MAX_BODY, ReviewRequired, verify_signature
-from ..models.bridge import QUIET
 
 
 class BridgeController(http.Controller):
@@ -23,7 +22,7 @@ class BridgeController(http.Controller):
             return request.make_json_response({'error': 'unauthorized'}, status=401)
         try:
             payload = json.loads(raw)
-            scoped = store.with_user(store.user_id).with_company(store.company_id).with_context(allowed_company_ids=[store.company_id.id], **QUIET)
+            scoped = store._execution_store()
             result = scoped._accept(payload)
             return request.make_json_response(result, headers=[('Cache-Control', 'no-store')])
         except (ReviewRequired, ValueError, TypeError, UserError, ValidationError) as exc:

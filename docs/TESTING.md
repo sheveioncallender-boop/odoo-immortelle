@@ -2,7 +2,11 @@
 
 The installed connector has passed a controlled signed order and stock test. It is **not ready for full live-store activation**: theme checkout, gateways and the commercial paths below remain incomplete.
 
-## Current deployment and automated checks
+## Administrator execution update — 8 December 2026
+
+Odoo 0.3.2 adds existing-Administrator execution without a second user, an atomic paused reassignment preserving connection identity/history, company-restricted non-superuser execution, and inactive-account checks before import, expiration or stock delivery. Ten new native cases cover archived-user replacement, duplicate/cancellation behavior, exact company rules, scope/clone rejection, failed-setup rollback, unpaid-only validation, BOM/product checks and production-mode compatibility in disposable CI. CI and installed-upgrade results are pending for this build. WordPress remains 0.3.1.
+
+## Previously verified deployment and automated checks
 
 Functional commit `5edbaa844ec521534059a256aa27ac4b045c56e6` is deployed through CloudPepper as Odoo `19.0.0.3.1`; WordPress staging has plugin `0.3.1`, protocol schema 2. A completed backup preceded the Odoo upgrade. Automatic repository-wide module upgrades and Python requirements remain off. Restore has not been rehearsed.
 
